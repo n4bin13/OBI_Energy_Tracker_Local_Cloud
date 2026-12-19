@@ -390,6 +390,11 @@ void handleUdpPacket(int packetSize) {
 
   initIdentity();
   const long id = readJsonLong((const char *)packet, "id", 0);
+  const IPAddress remoteIp = g_udp.remoteIP();
+  const uint16_t remotePort = g_udp.remotePort();
+  ++g_requestCount;
+  const bool shouldLog = g_requestCount == 1 || g_requestCount % 100 == 0;
+
   char result[kResultSize] = "";
   char response[kResponseSize] = "";
 
@@ -397,6 +402,10 @@ void handleUdpPacket(int packetSize) {
   if (!ok && isKnownMethodWithoutLiveData(method)) {
     // No fresh meter reading is available. Drop the measurement request rather
     // than tell the battery that grid power is zero or that the method is absent.
+    if (shouldLog) {
+      Serial.printf("[shelly] UDP RPC #%lu %s from %s:%u ignored: no fresh reader value\n",
+        (unsigned long)g_requestCount, method, remoteIp.toString().c_str(), remotePort);
+    }
     return;
   }
   int written;
@@ -426,17 +435,13 @@ void handleUdpPacket(int packetSize) {
   // responses conservatively so no IP fragmentation is needed.
   if (written > 1400) return;
 
-  const IPAddress remoteIp = g_udp.remoteIP();
-  const uint16_t remotePort = g_udp.remotePort();
   g_udp.beginPacket(remoteIp, remotePort);
   g_udp.write((const uint8_t *)response, (size_t)written);
-  g_udp.endPacket();
-
-  ++g_requestCount;
-  if (g_requestCount == 1 || g_requestCount % 100 == 0) {
-    Serial.printf("[shelly] UDP RPC #%lu %s from %s:%u%s\n",
+  const bool sent = g_udp.endPacket() == 1;
+  if (shouldLog) {
+    Serial.printf("[shelly] UDP RPC #%lu %s from %s:%u -> %s\n",
       (unsigned long)g_requestCount, method, remoteIp.toString().c_str(),
-      remotePort, ok ? "" : " (no handler / no fresh reader data)");
+      remotePort, sent ? "reply sent" : "reply failed");
   }
 }
 } // namespace
