@@ -666,11 +666,13 @@ void shellyemu_mdns_add_services() {
   initIdentity();
   // Same service types and TXT keys as Energy2Shelly_ESP's Pro 3EM advertisement.
   MDNS.addService("http", "tcp", 80);
+  mdns_service_instance_name_set("_http", "_tcp", g_deviceId);
   MDNS.addServiceTxt("http", "tcp", "arch", "esp8266");
   MDNS.addServiceTxt("http", "tcp", "gen", "2");
   MDNS.addServiceTxt("http", "tcp", "fw_id", kShellyFwId);
   MDNS.addServiceTxt("http", "tcp", "id", (const char *)g_deviceId);
   MDNS.addService("shelly", "tcp", 80);
+  mdns_service_instance_name_set("_shelly", "_tcp", g_deviceId);
   MDNS.addServiceTxt("shelly", "tcp", "arch", "esp8266");
   MDNS.addServiceTxt("shelly", "tcp", "gen", "2");
   MDNS.addServiceTxt("shelly", "tcp", "fw_id", kShellyFwId);
