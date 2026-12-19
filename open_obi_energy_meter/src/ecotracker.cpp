@@ -12,6 +12,7 @@
 // so the emulation is a re-labelling of existing values, not a conversion with rounding to get wrong.
 #include "ecotracker.h"
 #include "reader.h"
+#include "shellyemu.h"
 #include <WiFi.h>
 #include <ESPmDNS.h>
 #include <Preferences.h>
@@ -53,6 +54,7 @@ static bool     g_haveLast = false;
 // mDNS bookkeeping — the record has to be republished when the IP changes (DHCP lease, reconnect, the
 // static-IP setting being turned on), otherwise EcoFlow keeps polling an address we no longer hold.
 static bool      g_mdnsUp = false;
+static bool      g_mdnsEcoAdvertised = false;
 static IPAddress g_mdnsIp;
 static uint32_t  g_lastPollMs = 0;   // last GET /v1/json — the UI's proof that the STREAM is actually talking
 static uint32_t  g_pollCount = 0;
@@ -260,28 +262,38 @@ void eco_handle_v1json() {
 // record is not a convenience -- without it the meter cannot be added at all.
 static void ecoMdnsStop() {
   if (!g_mdnsUp) return;
-  MDNS.end();
+  MDNS.end();  // shared responder: this withdraws Shelly and EcoTracker services together
   g_mdnsUp = false;
-  Serial.println("[eco] mDNS record withdrawn");
+  g_mdnsEcoAdvertised = false;
+  Serial.println("[mdns] Shelly/EcoTracker services withdrawn");
 }
 static void ecoMdnsStart(IPAddress ip) {
   ecoMdnsStop();
-  if (!MDNS.begin(ecoHostname())) { Serial.println("[eco] mDNS start FAILED"); return; }
-  MDNS.setInstanceName(ecoHostname());
-  MDNS.addService("everhome", "tcp", 80);
-  MDNS.addServiceTxt("everhome", "tcp", "ip", ip.toString().c_str());
-  MDNS.addServiceTxt("everhome", "tcp", "serial", (const char *)g_ecoSerial);
-  MDNS.addServiceTxt("everhome", "tcp", "productid", ECOTRACKER_PRODUCTID);
-  g_mdnsUp = true; g_mdnsIp = ip;
-  Serial.printf("[eco] advertising %s._everhome._tcp on %s:80 (serial %s, mac %s)\n",
-                ecoHostname(), ip.toString().c_str(), g_ecoSerial, ecoMac());
+  const char *host = shellyemu_mdns_hostname();
+  if (!MDNS.begin(host)) { Serial.println("[mdns] responder start FAILED"); return; }
+  MDNS.setInstanceName(host);
+  shellyemu_mdns_add_services();  // _http._tcp and _shelly._tcp, matching Energy2Shelly_ESP
+  if (g_ecoOn) {
+    MDNS.addService("everhome", "tcp", 80);
+    MDNS.addServiceTxt("everhome", "tcp", "ip", ip.toString().c_str());
+    MDNS.addServiceTxt("everhome", "tcp", "serial", (const char *)g_ecoSerial);
+    MDNS.addServiceTxt("everhome", "tcp", "productid", ECOTRACKER_PRODUCTID);
+    Serial.printf("[eco] advertising _everhome._tcp on %s:80 (serial %s, mac %s)\n",
+                  ip.toString().c_str(), g_ecoSerial, ecoMac());
+  }
+  g_mdnsUp = true;
+  g_mdnsEcoAdvertised = g_ecoOn;
+  g_mdnsIp = ip;
+  Serial.printf("[shelly] advertising %s._shelly._tcp and %s._http._tcp on %s:80\n",
+                host, host, ip.toString().c_str());
 }
 
 void eco_service(bool wifiUp) {
-  if (!g_ecoOn || !wifiUp) { ecoMdnsStop(); return; }
+  // Shelly Pro 3EM is always advertised; EcoTracker's everHome record is optional.
+  if (!wifiUp) { ecoMdnsStop(); return; }
   IPAddress ip = WiFi.localIP();
   if (ip == IPAddress((uint32_t)0)) return;
-  if (!g_mdnsUp || ip != g_mdnsIp) ecoMdnsStart(ip);
+  if (!g_mdnsUp || ip != g_mdnsIp || g_mdnsEcoAdvertised != g_ecoOn) ecoMdnsStart(ip);
 }
 
 // ---------------------------------------------------------------------------- POST /api/ecotracker
@@ -347,7 +359,7 @@ String eco_status_json() {
   j += ",\"serial\":" + jstr(g_ecoSerial);
   j += ",\"pairing\":" + String(pairingActive() ? "true" : "false");
   j += ",\"pairing_left_s\":" + String(pairingActive() ? (long)((PAIRING_WINDOW_MS - (millis() - g_pairingArmedMs)) / 1000) : 0);
-  j += ",\"advertised\":" + String(g_mdnsUp ? "true" : "false");
+  j += ",\"advertised\":" + String((g_mdnsUp && g_mdnsEcoAdvertised) ? "true" : "false");
   j += ",\"port\":80";
   j += ",\"polls\":" + String(g_pollCount);
   j += ",\"last_poll_s\":" + String(g_lastPollMs ? (long)((millis() - g_lastPollMs) / 1000) : -1);
