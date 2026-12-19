@@ -7,6 +7,7 @@
 #include "web_gzip.h"
 #include "web_assets.h"
 #include "reader.h"
+#include "shellyemu.h"
 #include "flash_dbg.h"
 #include "hist_ram.h"             // in-RAM sample ring for the reduced/off history storage modes
 #include <WiFi.h>
@@ -4438,6 +4439,7 @@ static void webTask(void *) {
     }
     if (g_serverUp) {
       server.handleClient();
+      shellyemu_service();   // local Shelly Pro 3EM JSON-RPC/UDP endpoint for Marstek
       if (conn) mqttService();                                // keep MQTT serviced even during a reader OTA — pausing it
                                                               // let the broker's keepalive lapse and drop the client
                                                               // (which then didn't reconnect on its own)
