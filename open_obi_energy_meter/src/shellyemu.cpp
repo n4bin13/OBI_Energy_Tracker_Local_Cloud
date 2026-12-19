@@ -22,6 +22,7 @@ bool g_udpStarted = false;
 bool g_prefsLoaded = false;
 uint32_t g_lastBindAttemptMs = 0;
 uint32_t g_requestCount = 0;
+uint32_t g_lastRequestMs = 0;
 
 char g_deviceId[40] = "";
 char g_macUpper[13] = "";
@@ -393,6 +394,7 @@ void handleUdpPacket(int packetSize) {
   const IPAddress remoteIp = g_udp.remoteIP();
   const uint16_t remotePort = g_udp.remotePort();
   ++g_requestCount;
+  g_lastRequestMs = millis();
   const bool shouldLog = g_requestCount == 1 || g_requestCount % 100 == 0;
 
   char result[kResultSize] = "";
@@ -483,4 +485,27 @@ void shellyemu_service() {
     if (packetSize <= 0) break;
     handleUdpPacket(packetSize);
   }
+}
+
+String shellyemu_status_json() {
+  Reader *r = activeReader();
+  String j = "{\"enabled\":true";
+  j += ",\"listening\":" + String(g_udpStarted ? "true" : "false");
+  j += ",\"port\":" + String(kRpcPort);
+  j += ",\"requests\":" + String(g_requestCount);
+  j += ",\"last_request_age_s\":" +
+       String(g_lastRequestMs ? (long)((millis() - g_lastRequestMs) / 1000UL) : -1);
+  if (r) {
+    char handle[7];
+    snprintf(handle, sizeof(handle), "%02X%02X%02X", r->handle[0], r->handle[1], r->handle[2]);
+    int32_t power = 0;
+    j += ",\"reader_id\":\"" + String(handle) + "\"";
+    j += ",\"reader_age_s\":" + String((millis() - r->lastEnergyMs) / 1000UL);
+    if (livePower(*r, power)) j += ",\"power_w\":" + String((long)power);
+    else j += ",\"power_w\":null";
+  } else {
+    j += ",\"reader_id\":null,\"reader_age_s\":null,\"power_w\":null";
+  }
+  j += "}";
+  return j;
 }

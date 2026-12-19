@@ -515,6 +515,7 @@ static String statusJson() {
     j += ",\"tz\":" + jstr(g_tz) + ",\"ntp\":" + jstr(g_ntp) + ",\"time\":\"" + tb + "\",\"time_valid\":" + String(tv ? "true" : "false"); }
   j += ",\"night_mode\":" + String(g_nightMode ? "true" : "false");
   j += ",\"ecotracker\":" + eco_status_json();
+  j += ",\"shelly_pro3em\":" + shellyemu_status_json();
   j += ",\"num_fmt\":" + String(g_numFmt);   // 0=auto(follow lang) 1=EU (1.234,56) 2=US (1,234.56)
   j += ",\"hide_unbound\":" + String(g_hideUnbound ? "true" : "false");
   j += ",\"lora_sf\":" + String(g_loraSF);   // SF actually running since boot -- see /api/lora/sf
@@ -4438,8 +4439,8 @@ static void webTask(void *) {
       }
     }
     if (g_serverUp) {
+      shellyemu_service();   // service Marstek UDP before HTTP handlers can spend time on a slow client
       server.handleClient();
-      shellyemu_service();   // local Shelly Pro 3EM JSON-RPC/UDP endpoint for Marstek
       if (conn) mqttService();                                // keep MQTT serviced even during a reader OTA — pausing it
                                                               // let the broker's keepalive lapse and drop the client
                                                               // (which then didn't reconnect on its own)

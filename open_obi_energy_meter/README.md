@@ -474,6 +474,8 @@ separate EcoTracker implementation.
   answered. The gateway never reports a made-up zero that could cause the battery to regulate against false data.
 - Only one meter emulator should answer on UDP 1010 in a broadcast domain. A real Shelly Pro 3EM or another
   emulator listening on the same port can make the Jupiter's selection ambiguous.
+- For diagnosis, inspect `/api/status`: the `shelly_pro3em` object shows whether UDP 1010 is listening,
+  the number and age of incoming requests, the selected reader and the power value currently being served.
 
 This is a Marstek-specific UDP service, not a complete replacement for every Shelly feature. In particular, it does
 not add a second mDNS responder, because OpenOBI already uses ESPmDNS for the independent EcoTracker service.
@@ -1080,6 +1082,8 @@ EcoTracker-Implementierung bleibt davon unabhängig.
   regeln könnte.
 - Im Broadcast-Bereich sollte nur ein Zähleremulator auf UDP 1010 antworten. Ein echter Shelly Pro 3EM oder ein
   weiterer Emulator auf demselben Port kann die Auswahl des Jupiters mehrdeutig machen.
+- Zur Fehlersuche unter `/api/status` das Objekt `shelly_pro3em` prüfen: Es zeigt Listener-Status, Anzahl und
+  Alter eingehender Anfragen, den ausgewählten Reader und die aktuell ausgegebene Leistung.
 
 Das ist eine Marstek-spezifische UDP-Schnittstelle und kein vollständiger Ersatz für sämtliche Shelly-Funktionen.
 Ein zweiter mDNS-Responder wird bewusst nicht gestartet, weil OpenOBI mDNS bereits für den unabhängigen
