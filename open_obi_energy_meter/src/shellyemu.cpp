@@ -8,6 +8,7 @@
 #include <ESPmDNS.h>
 #include <Preferences.h>
 #include <WebServer.h>
+#include <LittleFS.h>
 #include <math.h>
 #include <ctype.h>
 #include <stdlib.h>
@@ -25,7 +26,18 @@ constexpr char kShellyVersion[] = "1.4.4";
 constexpr char kShellyFwId[] = "20241011-114455/1.4.4-g6d2a586";
 
 WiFiUDP g_udp;
+WiFiUDP g_pushUdp;                 // separate socket: outbound notifications never disturb Marstek polling
 bool g_udpStarted = false;
+bool g_pushEnabled = false;       // Shelly RPC NotifyStatus push; disabled unless explicitly configured
+char g_pushIp[16] = "";
+uint16_t g_pushPort = 10101;
+uint16_t g_pushIntervalS = 5;
+char g_pushDst[40] = "homeassistant";
+uint32_t g_lastPushAttemptMs = 0;
+uint32_t g_lastPushSentMs = 0;
+uint32_t g_pushCount = 0;
+uint32_t g_pushFailureCount = 0;
+uint32_t g_pushNoDataCount = 0;
 bool g_prefsLoaded = false;           // energy-counter persistence
 bool g_configLoaded = false;
 bool g_enabled = true;                // preserve the existing always-on default
@@ -74,6 +86,17 @@ bool validDeviceId(const char *id) {
   return true;
 }
 
+bool validPushAddress(const char *text, IPAddress *parsed = nullptr) {
+  if (!text || !text[0]) return false;
+  IPAddress ip;
+  if (!ip.fromString(text)) return false;
+  // Accept ordinary unicast IPv4 destinations only. Broadcast and multicast are deliberately
+  // excluded to prevent accidental LAN-wide packet floods from a mistyped destination.
+  if (ip[0] == 0 || ip[0] == 127 || ip[0] >= 224) return false;
+  if (parsed) *parsed = ip;
+  return true;
+}
+
 void loadConfig() {
   if (g_configLoaded) return;
   g_prefs.begin("obishelly", true);
@@ -90,6 +113,14 @@ void loadConfig() {
   if (g_powerOffsetW < -10000 || g_powerOffsetW > 10000) g_powerOffsetW = 0;
   g_staleSeconds = g_prefs.getUShort("stale", 300);
   { String id = g_prefs.getString("devid", ""); if (validDeviceId(id.c_str())) id.toCharArray(g_deviceIdOverride, sizeof(g_deviceIdOverride)); }
+  g_pushEnabled = g_prefs.getBool("push_on", false);
+  { String ip = g_prefs.getString("push_ip", ""); ip.toCharArray(g_pushIp, sizeof(g_pushIp)); }
+  g_pushPort = g_prefs.getUShort("push_port", 10101); if (!g_pushPort) g_pushPort = 10101;
+  g_pushIntervalS = g_prefs.getUShort("push_sec", 5); if (g_pushIntervalS < 1 || g_pushIntervalS > 3600) g_pushIntervalS = 5;
+  { String dst = g_prefs.getString("push_dst", "homeassistant");
+    if (validDeviceId(dst.c_str())) dst.toCharArray(g_pushDst, sizeof(g_pushDst)); }
+  IPAddress pushIp;
+  if (g_pushEnabled && (!validPushAddress(g_pushIp, &pushIp) || !validDeviceId(g_pushDst))) g_pushEnabled = false;
   g_prefs.end();
   g_configLoaded = true;
 }
@@ -340,21 +371,37 @@ bool buildDeviceInfo(char *out, size_t outSize) {
 bool buildSysStatus(char *out, size_t outSize) {
   initIdentity();
   const time_t now = time(nullptr);
-  char timeText[6] = "00:00";
-  if (now > 0) {
+  const bool timeValid = now > 1700000000;  // do not advertise the epoch as a plausible wall clock
+  char timeText[6] = "";
+  if (timeValid) {
     struct tm tmNow;
     localtime_r(&now, &tmNow);
     strftime(timeText, sizeof(timeText), "%H:%M", &tmNow);
   }
-  const int written = snprintf(out, outSize,
-    "{\"mac\":\"%s\",\"restart_required\":false,\"time\":\"%s\",\"unixtime\":%lld,"
-    "\"last_sync_ts\":%lld,\"uptime\":%lu,\"ram_size\":%lu,\"ram_free\":%lu,"
-    "\"fs_size\":%lu,\"fs_free\":%lu,\"cfg_rev\":10,\"kvs_rev\":2725,"
-    "\"schedule_rev\":0,\"webhook_rev\":0,\"btrelay_rev\":0,\"available_updates\":{}}",
-    g_macUpper, timeText, (long long)now, (long long)now,
-    (unsigned long)(millis() / 1000UL),
-    (unsigned long)ESP.getHeapSize(), (unsigned long)ESP.getFreeHeap(),
-    (unsigned long)ESP.getFlashChipSize(), (unsigned long)ESP.getFreeSketchSpace());
+  const uint32_t fsSize = (uint32_t)LittleFS.totalBytes();
+  const uint32_t fsUsed = (uint32_t)LittleFS.usedBytes();
+  const uint32_t fsFree = fsSize > fsUsed ? fsSize - fsUsed : 0;
+  int written;
+  if (timeValid) {
+    written = snprintf(out, outSize,
+      "{\"mac\":\"%s\",\"restart_required\":false,\"time\":\"%s\",\"unixtime\":%lld,"
+      "\"last_sync_ts\":%lld,\"uptime\":%lu,\"ram_size\":%lu,\"ram_free\":%lu,"
+      "\"fs_size\":%lu,\"fs_free\":%lu,\"cfg_rev\":10,\"kvs_rev\":2725,"
+      "\"schedule_rev\":0,\"webhook_rev\":0,\"btrelay_rev\":0,\"available_updates\":{}}",
+      g_macUpper, timeText, (long long)now, (long long)now,
+      (unsigned long)(millis() / 1000UL),
+      (unsigned long)ESP.getHeapSize(), (unsigned long)ESP.getFreeHeap(),
+      (unsigned long)fsSize, (unsigned long)fsFree);
+  } else {
+    written = snprintf(out, outSize,
+      "{\"mac\":\"%s\",\"restart_required\":false,\"time\":null,\"unixtime\":null,"
+      "\"last_sync_ts\":null,\"uptime\":%lu,\"ram_size\":%lu,\"ram_free\":%lu,"
+      "\"fs_size\":%lu,\"fs_free\":%lu,\"cfg_rev\":10,\"kvs_rev\":2725,"
+      "\"schedule_rev\":0,\"webhook_rev\":0,\"btrelay_rev\":0,\"available_updates\":{}}",
+      g_macUpper, (unsigned long)(millis() / 1000UL),
+      (unsigned long)ESP.getHeapSize(), (unsigned long)ESP.getFreeHeap(),
+      (unsigned long)fsSize, (unsigned long)fsFree);
+  }
   return written > 0 && (size_t)written < outSize;
 }
 
@@ -375,17 +422,20 @@ bool buildWifiStatus(char *out, size_t outSize) {
 
 bool buildSysConfig(char *out, size_t outSize) {
   initIdentity();
-  const IPAddress ip = WiFi.localIP();
+  char dstJson[64] = "null";
+  IPAddress pushIp;
+  if (g_pushEnabled && validPushAddress(g_pushIp, &pushIp)) {
+    snprintf(dstJson, sizeof(dstJson), "\"%s:%u\"", g_pushIp, (unsigned)g_pushPort);
+  }
+  const char *listenPort = g_enabled ? "1010" : "null";
   const int written = snprintf(out, outSize,
     "{\"device\":{\"name\":null,\"mac\":\"%s\",\"fw_id\":\"%s\",\"eco_mode\":false,"
     "\"profile\":\"triphase\",\"discoverable\":false},"
     "\"location\":{\"tz\":\"Europe/Berlin\",\"lat\":0.0,\"lon\":0.0},"
     "\"debug\":{\"mqtt\":{\"enable\":false},\"websocket\":{\"enable\":false},\"udp\":{\"addr\":null}},"
-    "\"ui_data\":{},\"rpc_udp\":{\"dst_addr\":\"%u.%u.%u.%u\",\"listen_port\":%u},"
+    "\"ui_data\":{},\"rpc_udp\":{\"dst_addr\":%s,\"listen_port\":%s},"
     "\"sntp\":{\"server\":null},\"cfg_rev\":10}",
-    g_macUpper, kShellyFwId,
-    (unsigned int)ip[0], (unsigned int)ip[1], (unsigned int)ip[2], (unsigned int)ip[3],
-    (unsigned int)kRpcPort);
+    g_macUpper, kShellyFwId, dstJson, listenPort);
   return written > 0 && (size_t)written < outSize;
 }
 
@@ -417,24 +467,36 @@ bool buildShellyConfig(char *out, size_t outSize) {
 
 bool buildShellyStatus(char *out, size_t outSize, Reader *reader, int32_t power) {
   char em[768];
-  char emdata[512];
+  char emdata[512] = "{}";
   char sys[640];
   char wifi[256];
   if (!buildEmStatus(em, sizeof(em), reader, power) ||
-      !buildEmDataStatus(emdata, sizeof(emdata), reader) ||
       !buildSysStatus(sys, sizeof(sys)) ||
       !buildWifiStatus(wifi, sizeof(wifi))) return false;
+  const bool haveEnergy = buildEmDataStatus(emdata, sizeof(emdata), reader);
 
   double temperature = 25.0;
 #ifdef ESP32
   temperature = temperatureRead();
 #endif
-  const int written = snprintf(out, outSize,
-    "{\"ble\":{},\"bthome\":{},\"cloud\":{\"connected\":false},"
-    "\"em:0\":%s,\"emdata:0\":%s,\"eth\":{\"ip\":null,\"ip6\":null},\"modbus\":{},"
-    "\"mqtt\":{\"connected\":false},\"sys\":%s,"
-    "\"temperature:0\":{\"id\":0,\"tC\":%.2f,\"tF\":%.2f},\"wifi\":%s}",
-    em, emdata, sys, temperature, (temperature * 9.0 / 5.0) + 32.0, wifi);
+  int written;
+  if (haveEnergy) {
+    written = snprintf(out, outSize,
+      "{\"ble\":{},\"bthome\":{},\"cloud\":{\"connected\":false},"
+      "\"em:0\":%s,\"emdata:0\":%s,\"eth\":{\"ip\":null,\"ip6\":null},\"modbus\":{},"
+      "\"mqtt\":{\"connected\":false},\"sys\":%s,"
+      "\"temperature:0\":{\"id\":0,\"tC\":%.2f,\"tF\":%.2f},\"wifi\":%s}",
+      em, emdata, sys, temperature, (temperature * 9.0 / 5.0) + 32.0, wifi);
+  } else {
+    // Current active power remains useful even when cumulative energy registers are unavailable.
+    // Omit that component rather than dropping the whole GetStatus response or inventing zero totals.
+    written = snprintf(out, outSize,
+      "{\"ble\":{},\"bthome\":{},\"cloud\":{\"connected\":false},"
+      "\"em:0\":%s,\"eth\":{\"ip\":null,\"ip6\":null},\"modbus\":{},"
+      "\"mqtt\":{\"connected\":false},\"sys\":%s,"
+      "\"temperature:0\":{\"id\":0,\"tC\":%.2f,\"tF\":%.2f},\"wifi\":%s}",
+      em, sys, temperature, (temperature * 9.0 / 5.0) + 32.0, wifi);
+  }
   return written > 0 && (size_t)written < outSize;
 }
 
@@ -470,11 +532,11 @@ bool buildRpcResult(const char *method, char *out, size_t outSize) {
   if (!strcmp(method, "Shelly.GetComponents")) {
     if (!havePower) return false;
     char em[768];
-    char emdata[512];
+    char emdata[512] = "{}";
     char emConfig[256];
     if (!buildEmStatus(em, sizeof(em), reader, power) ||
-        !buildEmDataStatus(emdata, sizeof(emdata), reader) ||
         !buildEmConfig(emConfig, sizeof(emConfig))) return false;
+    (void)buildEmDataStatus(emdata, sizeof(emdata), reader);
     const int written = snprintf(out, outSize,
       "{\"components\":[{\"key\":\"em:0\",\"status\":%s,\"config\":%s},"
       "{\"key\":\"emdata:0\",\"status\":%s,\"config\":{}}],"
@@ -890,6 +952,28 @@ void shellyemu_handle_cfg() {
   deviceId.trim();
   if (deviceId.length() && !validDeviceId(deviceId.c_str())) { bad("device_id"); return; }
 
+  String pushOnText = g_httpServer->arg("push_on");
+  if (pushOnText != "0" && pushOnText != "1" && pushOnText != "true" && pushOnText != "false") {
+    bad("push_enabled"); return;
+  }
+  const bool newPushEnabled = pushOnText == "1" || pushOnText == "true";
+  String pushIpText = g_httpServer->arg("push_ip"); pushIpText.trim();
+  long pushPort, pushInterval;
+  if (!parseNumber(g_httpServer->arg("push_port"), 1, 65535, pushPort) ||
+      !parseNumber(g_httpServer->arg("push_interval"), 1, 3600, pushInterval)) {
+    bad("push_range"); return;
+  }
+  String pushDstText = g_httpServer->arg("push_dst"); pushDstText.trim();
+  if (!pushDstText.length()) pushDstText = "homeassistant";
+  IPAddress parsedPushIp;
+  if (newPushEnabled && (!validPushAddress(pushIpText.c_str(), &parsedPushIp) ||
+                         !validDeviceId(pushDstText.c_str()))) {
+    bad("push_destination"); return;
+  }
+  if (!newPushEnabled && pushDstText.length() && !validDeviceId(pushDstText.c_str())) {
+    bad("push_destination"); return;
+  }
+
   const bool deviceIdChanged = deviceId != String(g_deviceIdOverride);
   g_enabled = newEnabled;
   memcpy(g_readerHandle, newReader, sizeof(g_readerHandle));
@@ -902,6 +986,12 @@ void shellyemu_handle_cfg() {
   g_powerOffsetW = (int16_t)offset;
   g_staleSeconds = (uint16_t)stale;
   deviceId.toCharArray(g_deviceIdOverride, sizeof(g_deviceIdOverride));
+  g_pushEnabled = newPushEnabled;
+  pushIpText.toCharArray(g_pushIp, sizeof(g_pushIp));
+  g_pushPort = (uint16_t)pushPort;
+  g_pushIntervalS = (uint16_t)pushInterval;
+  pushDstText.toCharArray(g_pushDst, sizeof(g_pushDst));
+  g_lastPushAttemptMs = 0;
   g_configLoaded = true;
 
   if (deviceIdChanged) {
@@ -921,6 +1011,11 @@ void shellyemu_handle_cfg() {
   g_prefs.putShort("offset", g_powerOffsetW);
   g_prefs.putUShort("stale", g_staleSeconds);
   g_prefs.putString("devid", g_deviceIdOverride);
+  g_prefs.putBool("push_on", g_pushEnabled);
+  g_prefs.putString("push_ip", g_pushIp);
+  g_prefs.putUShort("push_port", g_pushPort);
+  g_prefs.putUShort("push_sec", g_pushIntervalS);
+  g_prefs.putString("push_dst", g_pushDst);
   g_prefs.end();
 
   if (!g_enabled && g_udpStarted) {
@@ -930,6 +1025,7 @@ void shellyemu_handle_cfg() {
   } else if (g_enabled) {
     g_lastBindAttemptMs = 0;
   }
+  if (!g_pushEnabled) g_pushUdp.stop();
   Serial.printf("[shelly] config saved: %s, phases=%u, reader=%s, offset=%d W\n",
                 g_enabled ? "enabled" : "disabled", g_phaseCount,
                 readerText.length() ? readerText.c_str() : "auto", g_powerOffsetW);
@@ -954,25 +1050,92 @@ void shellyemu_init() {
   }
 }
 
+void servicePush() {
+  if (!g_pushEnabled || !g_enabled || WiFi.status() != WL_CONNECTED) return;
+  const uint32_t nowMs = millis();
+  const uint32_t intervalMs = (uint32_t)g_pushIntervalS * 1000UL;
+  if (g_lastPushAttemptMs && nowMs - g_lastPushAttemptMs < intervalMs) return;
+  g_lastPushAttemptMs = nowMs;
+
+  IPAddress destination;
+  if (!validPushAddress(g_pushIp, &destination) || !g_pushPort || !validDeviceId(g_pushDst)) {
+    ++g_pushFailureCount;
+    return;
+  }
+  Reader *reader = activeReader();
+  int32_t power = 0;
+  char em[768];
+  if (!reader || !buildEmStatus(em, sizeof(em), reader, power)) {
+    ++g_pushNoDataCount;
+    return;
+  }
+  const time_t now = time(nullptr);
+  if (now <= 1700000000) {  // NotifyStatus requires a real UTC Unix timestamp.
+    ++g_pushNoDataCount;
+    return;
+  }
+
+  char emdata[512] = "{}";
+  const bool haveEnergy = buildEmDataStatus(emdata, sizeof(emdata), reader);
+  char params[1400];
+  const double timestamp = (double)now + (double)(nowMs % 1000UL) / 1000.0;
+  int paramsWritten;
+  if (haveEnergy) {
+    paramsWritten = snprintf(params, sizeof(params),
+      "{\"ts\":%.3f,\"em:0\":%s,\"emdata:0\":%s}", timestamp, em, emdata);
+  } else {
+    paramsWritten = snprintf(params, sizeof(params),
+      "{\"ts\":%.3f,\"em:0\":%s}", timestamp, em);
+  }
+  if (paramsWritten <= 0 || (size_t)paramsWritten >= sizeof(params)) {
+    ++g_pushFailureCount;
+    return;
+  }
+
+  char packet[kResponseSize];
+  const int packetLength = snprintf(packet, sizeof(packet),
+    "{\"src\":\"%s\",\"dst\":\"%s\",\"method\":\"NotifyStatus\",\"params\":%s}",
+    g_deviceId, g_pushDst, params);
+  if (packetLength <= 0 || (size_t)packetLength >= sizeof(packet) || packetLength > 1400) {
+    ++g_pushFailureCount;
+    return;
+  }
+  if (!g_pushUdp.beginPacket(destination, g_pushPort)) {
+    ++g_pushFailureCount;
+    return;
+  }
+  const size_t sentBytes = g_pushUdp.write((const uint8_t *)packet, (size_t)packetLength);
+  const bool sent = sentBytes == (size_t)packetLength && g_pushUdp.endPacket() == 1;
+  if (sent) {
+    ++g_pushCount;
+    g_lastPushSentMs = nowMs;
+  } else {
+    ++g_pushFailureCount;
+    g_pushUdp.stop();
+  }
+}
+
 void shellyemu_service() {
   loadConfig();
   if (!g_enabled || WiFi.status() != WL_CONNECTED) {
     if (g_udpStarted) {
       g_udp.stop();
       g_udpStarted = false;
-      Serial.println("[shelly] UDP listener stopped (WiFi disconnected)");
+      Serial.println("[shelly] UDP listener stopped (WiFi disconnected or emulator disabled)");
     }
     return;
   }
   if (!g_udpStarted) shellyemu_init();
-  if (!g_udpStarted) return;
 
-  // Service small bursts without starving HTTP, MQTT, history or LoRa processing.
-  for (uint8_t i = 0; i < 4; ++i) {
-    const int packetSize = g_udp.parsePacket();
-    if (packetSize <= 0) break;
-    handleUdpPacket(packetSize);
+  // Service Marstek's request/response socket first; push uses its own UDP socket.
+  if (g_udpStarted) {
+    for (uint8_t i = 0; i < 4; ++i) {
+      const int packetSize = g_udp.parsePacket();
+      if (packetSize <= 0) break;
+      handleUdpPacket(packetSize);
+    }
   }
+  servicePush();
 }
 
 void shellyemu_register_http(WebServer *server) {
@@ -1046,6 +1209,15 @@ String shellyemu_status_json() {
   j += ",\"pf_percent\":" + String(g_pfPercent);
   j += ",\"power_offset_w\":" + String(g_powerOffsetW);
   j += ",\"stale_limit_s\":" + String(g_staleSeconds);
+  j += ",\"push_enabled\":" + String(g_pushEnabled ? "true" : "false");
+  j += ",\"push_ip\":" + jsonQuote(g_pushIp);
+  j += ",\"push_port\":" + String(g_pushPort);
+  j += ",\"push_interval_s\":" + String(g_pushIntervalS);
+  j += ",\"push_dst\":" + jsonQuote(g_pushDst);
+  j += ",\"push_sent\":" + String(g_pushCount);
+  j += ",\"push_failures\":" + String(g_pushFailureCount);
+  j += ",\"push_no_data_drops\":" + String(g_pushNoDataCount);
+  j += ",\"last_push_age_s\":" + String(g_lastPushSentMs ? (long)((millis() - g_lastPushSentMs) / 1000UL) : -1);
   j += ",\"device_id\":" + jsonQuote(shellyemu_mdns_hostname());
   j += ",\"device_id_override\":" + jsonQuote(g_deviceIdOverride);
   j += ",\"packets\":" + String(g_packetCount);
