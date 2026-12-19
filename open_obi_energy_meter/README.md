@@ -118,7 +118,7 @@ bind + ECDH). Everything was reverse-engineered from firmware `1.2.1`; details i
 | 11 | **Auto-update from GitHub** | pulls the newest release on a schedule (hours or days) — **off by default**, points at this repo or your own fork |
 | 12 | **Large on-device history** | daily summaries always in the small 128 KB partition; on the stock C3 gateway, raw samples use up to **~1.6 MB** of otherwise-unused OTA-partition space, and still survive a firmware update via a small guaranteed reserve |
 | 13 | **EcoFlow STREAM grid meter** | emulates an **everHome EcoTracker IR** (mDNS `_everhome._tcp` + `GET /v1/json`), so an EcoFlow STREAM Ultra / Ultra X / AC Pro adopts a reader **directly and fully locally** as its grid meter — no cloud, no extra device; off by default ([details](#ecoflow-stream)) |
-| 14 | **Marstek Jupiter meter** | answers Shelly Pro 3EM JSON-RPC requests over UDP broadcast on port 1010, using an assigned OBI reader as the source; aggregate power on phase A, no invented phase readings ([details](#marstek-jupiter)) |
+| 14 | **Marstek Jupiter meter** | emulates the Shelly Pro 3EM RPC profile used by Marstek: UDP/1010, HTTP RPC, mDNS Shelly/HTTP services; aggregate OBI power balanced across three synthetic phases ([details](#marstek-jupiter)) |
 
 ## Hardware & wiring
 
@@ -457,17 +457,19 @@ JSON above; each discovery entity just points a `value_template` at one of its f
 
 ## Marstek Jupiter as a consumer — Shelly Pro 3EM emulation <a id="marstek-jupiter"></a>
 
-A Marstek Jupiter C Plus can use the gateway as a **local Shelly Pro 3EM-compatible meter**. The emulator listens
-for the Jupiter's subnet-broadcast JSON-RPC requests on **UDP port 1010** and sends a unicast response to the
-requesting battery. It does not need mDNS for this Marstek discovery path, and it does not replace or disable the
-separate EcoTracker implementation.
+A Marstek Jupiter C Plus can use the gateway as a **local Shelly Pro 3EM-compatible meter**. The emulator
+answers the Jupiter's subnet-broadcast JSON-RPC requests over **UDP port 1010** with a unicast reply. It also
+provides Shelly HTTP RPC routes (/rpc and /rpc/{method}) and advertises the _shelly._tcp and _http._tcp
+services through the existing mDNS responder. The optional EcoTracker _everhome._tcp service remains available.
 
 - Keep the OBI gateway and Jupiter on the same LAN / broadcast domain. Guest Wi-Fi, client isolation, VLAN rules
   or a router that blocks subnet broadcasts can prevent discovery.
 - The OBI reader must be paired, assigned to this gateway and reporting a fresh reading. The emulator selects the
-  freshest assigned reader automatically; the port is fixed at **1010**.
-- The reader supplies one aggregate grid-power value, not three phase measurements. The emulator maps that total
-  to Shelly phase A and reports phases B/C as zero. It does not fabricate phase currents or phase powers.
+  freshest assigned reader automatically; the Marstek-facing UDP port is fixed at **1010**.
+- The reader supplies one aggregate grid-power value, not three independent phase measurements. Following
+  Energy2Shelly's tested three-phase mode, the total is split evenly across A/B/C so the Shelly Pro 3EM's
+  three-phase sum represents the actual OBI total. These are **synthetic balanced allocations**, not genuine
+  individual phase readings. Cumulative import/export Wh is distributed in the same way.
 - Import is positive and export negative, matching the Shelly active-power convention. Energy counters are served
   as **Wh** (not kWh) and guarded against counter rollbacks.
 - If the reader has no usable or fresh power reading (older than 300 s), measurement requests are deliberately not
@@ -475,10 +477,11 @@ separate EcoTracker implementation.
 - Only one meter emulator should answer on UDP 1010 in a broadcast domain. A real Shelly Pro 3EM or another
   emulator listening on the same port can make the Jupiter's selection ambiguous.
 - For diagnosis, inspect `/api/status`: the `shelly_pro3em` object shows whether UDP 1010 is listening,
-  the number and age of incoming requests, the selected reader and the power value currently being served.
+  the request count and age, the selected reader and the currently served total / synthetic phase value.
 
-This is a Marstek-specific UDP service, not a complete replacement for every Shelly feature. In particular, it does
-not add a second mDNS responder, because OpenOBI already uses ESPmDNS for the independent EcoTracker service.
+The RPC surface mirrors the methods commonly queried from a Shelly Pro 3EM by Energy2Shelly, including
+EM.GetStatus, EMData.GetStatus, Shelly.GetDeviceInfo, Shelly.GetComponents and matching Sys/WiFi methods.
+It is intentionally not a complete replacement for all Shelly firmware functionality.
 
 ## EcoFlow STREAM as a consumer — EcoTracker emulation <a id="ecoflow-stream"></a>
 
@@ -709,7 +712,7 @@ Bind + ECDH). Alles wurde aus Firmware `1.2.1` reversed; Details in
 | 11 | **Auto-Update von GitHub** | zieht das neueste Release nach Zeitplan (Stunden oder Tage) — **standardmäßig aus**, zeigt auf dieses Repo oder einen eigenen Fork |
 | 12 | **Große On-Device-History** | Tageswerte liegen immer in der kleinen 128-KB-Partition; auf dem Stock-C3-Gateway nutzen Rohdaten bis zu **~1,6 MB** sonst ungenutzten OTA-Partitionsspeicher und überstehen trotzdem ein Firmware-Update über eine kleine garantierte Reserve |
 | 13 | **EcoFlow-STREAM-Netzanschlusszähler** | emuliert einen **everHome EcoTracker IR** (mDNS `_everhome._tcp` + `GET /v1/json`), sodass ein EcoFlow STREAM Ultra / Ultra X / AC Pro einen Reader **direkt und komplett lokal** als Netzanschluss-Messgerät übernimmt — ohne Cloud, ohne Zusatzgerät; standardmäßig aus ([Details](#ecoflow-stream-de)) |
-| 14 | **Marstek-Jupiter-Zähler** | beantwortet Shelly-Pro-3EM-JSON-RPC-Anfragen über UDP-Broadcast auf Port 1010 und nutzt einen zugewiesenen OBI-Reader als Quelle; Gesamtleistung auf Phase A, keine erfundenen Phasenwerte ([Details](#marstek-jupiter-de)) |
+| 14 | **Marstek-Jupiter-Zähler** | emuliert das für Marstek verwendete Shelly-Pro-3EM-RPC-Profil: UDP/1010, HTTP-RPC, Shelly-/HTTP-mDNS-Dienste; Gesamtleistung gleichmäßig auf drei synthetische Phasen verteilt ([Details](#marstek-jupiter-de)) |
 
 ## Hardware & Verdrahtung
 
@@ -1064,17 +1067,18 @@ bleibt die eine JSON oben; jede Discovery-Entity zeigt nur mit einem `value_temp
 ## Marstek Jupiter als Abnehmer — Shelly-Pro-3EM-Emulation <a id="marstek-jupiter-de"></a>
 
 Ein Marstek Jupiter C Plus kann das Gateway als **lokalen Shelly-Pro-3EM-kompatiblen Zähler** verwenden. Die
-Emulation lauscht auf die UDP-Broadcast-Anfragen des Jupiters auf **Port 1010** und antwortet per Unicast direkt
-an den anfragenden Speicher. Für diesen Marstek-Erkennungsweg ist mDNS nicht erforderlich. Die separate
-EcoTracker-Implementierung bleibt davon unabhängig.
+Emulation beantwortet die UDP-Broadcast-Anfragen des Jupiters auf **Port 1010** per Unicast. Zusätzlich stellt sie
+Shelly-HTTP-RPC unter /rpc und /rpc/{Methode} bereit und kündigt _shelly._tcp sowie _http._tcp über den
+bereits vorhandenen mDNS-Responder an. Der optionale EcoTracker-Dienst _everhome._tcp bleibt erhalten.
 
 - OBI-Gateway und Jupiter müssen sich im selben LAN bzw. Broadcast-Bereich befinden. Gast-WLAN, Client-Isolation,
   VLAN-Regeln oder Router, die Subnetz-Broadcasts blockieren, können die Erkennung verhindern.
 - Der OBI-Reader muss gekoppelt, diesem Gateway zugewiesen und mit einem aktuellen Messwert verfügbar sein. Die
-  Emulation nimmt automatisch den zuletzt aktualisierten zugewiesenen Reader; der Port ist fest auf **1010** gesetzt.
-- Der Reader liefert eine Gesamtleistung, keine drei getrennten Phasenmessungen. Diese Gesamtleistung wird auf
-  Shelly-Phase A gelegt; Phase B und C werden mit null gemeldet. Phasenströme und Phasenleistungen werden nicht
-  erfunden.
+  Emulation nimmt automatisch den zuletzt aktualisierten zugewiesenen Reader; der Marstek-UDP-Port ist fest **1010**.
+- Der Reader liefert eine Gesamtleistung, keine drei getrennten Phasenmessungen. Entsprechend dem getesteten
+  Dreiphasen-Modus von Energy2Shelly wird die Gesamtleistung gleichmäßig auf A/B/C verteilt. Die Summe entspricht
+  dem OBI-Gesamtwert. Das sind **rechnerisch ausgeglichene Phasenwerte**, keine echten Einzelphasenmessungen.
+  Die kumulierten Bezugs- und Einspeiseenergien in Wh werden ebenso verteilt.
 - Netzbezug ist positiv, Einspeisung negativ (Shelly-Konvention). Energiezähler werden in **Wh** und nicht kWh
   übertragen und gegen Rücksprünge abgesichert.
 - Gibt es keinen brauchbaren oder aktuellen Leistungswert (älter als 300 s), beantwortet das Gateway die
@@ -1083,11 +1087,11 @@ EcoTracker-Implementierung bleibt davon unabhängig.
 - Im Broadcast-Bereich sollte nur ein Zähleremulator auf UDP 1010 antworten. Ein echter Shelly Pro 3EM oder ein
   weiterer Emulator auf demselben Port kann die Auswahl des Jupiters mehrdeutig machen.
 - Zur Fehlersuche unter `/api/status` das Objekt `shelly_pro3em` prüfen: Es zeigt Listener-Status, Anzahl und
-  Alter eingehender Anfragen, den ausgewählten Reader und die aktuell ausgegebene Leistung.
+  Alter der Anfragen, den ausgewählten Reader und den ausgegebenen Gesamt- sowie synthetischen Phasenwert.
 
-Das ist eine Marstek-spezifische UDP-Schnittstelle und kein vollständiger Ersatz für sämtliche Shelly-Funktionen.
-Ein zweiter mDNS-Responder wird bewusst nicht gestartet, weil OpenOBI mDNS bereits für den unabhängigen
-EcoTracker-Dienst verwendet.
+Die RPC-Oberfläche deckt die von Energy2Shelly üblichen Shelly-Pro-3EM-Methoden ab, darunter
+EM.GetStatus, EMData.GetStatus, Shelly.GetDeviceInfo, Shelly.GetComponents sowie passende Sys-/WiFi-Methoden.
+Es ist bewusst kein vollständiger Ersatz für sämtliche Funktionen der Shelly-Firmware.
 
 ## EcoFlow STREAM als Abnehmer — EcoTracker-Emulation <a id="ecoflow-stream-de"></a>
 
