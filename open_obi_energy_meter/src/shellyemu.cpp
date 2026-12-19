@@ -228,7 +228,7 @@ bool buildRpcResult(const char *method, char *out, size_t outSize) {
     const int n = snprintf(out, outSize,
       "{\"methods\":[\"Shelly.GetDeviceInfo\",\"Shelly.GetStatus\",\"Shelly.GetConfig\","
       "\"Shelly.GetComponents\",\"Shelly.ListMethods\",\"EM.GetStatus\",\"EM.GetConfig\","
-      "\"EMData.GetStatus\",\"Sys.GetStatus\",\"Sys.GetConfig\",\"Wifi.GetStatus\"]}");
+      "\"EMData.GetStatus\",\"Sys.GetStatus\",\"Sys.GetConfig\",\"WiFi.GetStatus\"]}");
     return n > 0 && (size_t)n < outSize;
   }
 
@@ -287,7 +287,7 @@ bool buildRpcResult(const char *method, char *out, size_t outSize) {
     return n > 0 && (size_t)n < outSize;
   }
 
-  if (!strcmp(method, "Wifi.GetStatus")) {
+  if (!strcmp(method, "WiFi.GetStatus")) {
     const int n = snprintf(out, outSize,
       "{\"sta_ip\":\"%s\",\"status\":\"got ip\",\"ssid\":\"%s\",\"rssi\":%d}",
       WiFi.localIP().toString().c_str(), WiFi.SSID().c_str(), WiFi.RSSI());
