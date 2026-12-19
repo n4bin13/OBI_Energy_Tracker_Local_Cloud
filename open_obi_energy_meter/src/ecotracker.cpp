@@ -269,7 +269,9 @@ static void ecoMdnsStop() {
 }
 static void ecoMdnsStart(IPAddress ip) {
   ecoMdnsStop();
-  const char *host = shellyemu_mdns_hostname();
+  // Keep the original EcoTracker hostname; Marstek discovers Shelly over UDP/1010,
+  // so changing this shared mDNS host adds no Marstek value and could regress EcoFlow pairing.
+  const char *host = ecoHostname();
   if (!MDNS.begin(host)) { Serial.println("[mdns] responder start FAILED"); return; }
   shellyemu_mdns_add_services();  // _http._tcp and _shelly._tcp, matching Energy2Shelly_ESP
   if (g_ecoOn) {
@@ -284,8 +286,8 @@ static void ecoMdnsStart(IPAddress ip) {
   g_mdnsUp = true;
   g_mdnsEcoAdvertised = g_ecoOn;
   g_mdnsIp = ip;
-  Serial.printf("[shelly] advertising %s._shelly._tcp and %s._http._tcp on %s:80\n",
-                host, host, ip.toString().c_str());
+  Serial.printf("[mdns] EcoTracker host %s; Shelly service instance %s on %s:80\n",
+                host, shellyemu_mdns_hostname(), ip.toString().c_str());
 }
 
 void eco_service(bool wifiUp) {
