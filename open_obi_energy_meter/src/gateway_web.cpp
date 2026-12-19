@@ -4525,5 +4525,5 @@ void web_factory_reset() {
   { Preferences p; p.begin("obikey",    false); p.clear(); p.end(); }   // per-reader TEA keys (ECDH result)
   { Preferences p; p.begin("obishelly", false); p.clear(); p.end(); }   // Shelly Pro 3EM counter continuity state
   if (g_fsOk) { LittleFS.format(); if (g_usingOtaHist) otaHist_format(); }  // wipe daily (always userdata) + raw
-  Serial.println("[web] factory reset: WiFi + MQTT + login + bound readers + history cleared");
+  Serial.println("[web] factory reset: WiFi + MQTT + login + bound readers + history + Shelly meter counters cleared");
 }
