@@ -1078,14 +1078,16 @@ void servicePush() {
   char emdata[512] = "{}";
   const bool haveEnergy = buildEmDataStatus(emdata, sizeof(emdata), reader);
   char params[1400];
-  const double timestamp = (double)now + (double)(nowMs % 1000UL) / 1000.0;
+  // time() only provides whole-second resolution here; do not fabricate millisecond precision
+  // from millis(), which is uptime-relative rather than wall-clock synchronized.
+  const long long timestamp = (long long)now;
   int paramsWritten;
   if (haveEnergy) {
     paramsWritten = snprintf(params, sizeof(params),
-      "{\"ts\":%.3f,\"em:0\":%s,\"emdata:0\":%s}", timestamp, em, emdata);
+      "{\"ts\":%lld,\"em:0\":%s,\"emdata:0\":%s}", timestamp, em, emdata);
   } else {
     paramsWritten = snprintf(params, sizeof(params),
-      "{\"ts\":%.3f,\"em:0\":%s}", timestamp, em);
+      "{\"ts\":%lld,\"em:0\":%s}", timestamp, em);
   }
   if (paramsWritten <= 0 || (size_t)paramsWritten >= sizeof(params)) {
     ++g_pushFailureCount;
