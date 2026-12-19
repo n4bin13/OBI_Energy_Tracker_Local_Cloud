@@ -75,6 +75,7 @@ int64_t g_lastExportWh = 0;
 int64_t g_lastPersistImportWh = 0;
 int64_t g_lastPersistExportWh = 0;
 bool g_haveCounters = false;
+bool g_haveExportCounter = false;  // separate validity: import may be known while export is still N/A
 uint32_t g_lastPersistMs = 0;
 
 bool validDeviceId(const char *id) {
@@ -93,6 +94,17 @@ bool validPushAddress(const char *text, IPAddress *parsed = nullptr) {
   // Accept ordinary unicast IPv4 destinations only. Broadcast and multicast are deliberately
   // excluded to prevent accidental LAN-wide packet floods from a mistyped destination.
   if (ip[0] == 0 || ip[0] == 127 || ip[0] >= 224) return false;
+  // Also reject the network and directed-broadcast address for the gateway's current subnet.
+  const IPAddress mask = WiFi.subnetMask();
+  bool allHostBitsZero = true;
+  bool allHostBitsOne = true;
+  for (uint8_t i = 0; i < 4; ++i) {
+    const uint8_t hostMask = (uint8_t)~mask[i];
+    const uint8_t hostBits = (uint8_t)(ip[i] & hostMask);
+    if (hostBits != 0) allHostBitsZero = false;
+    if (hostBits != hostMask) allHostBitsOne = false;
+  }
+  if (allHostBitsZero || allHostBitsOne) return false;
   if (parsed) *parsed = ip;
   return true;
 }
@@ -168,6 +180,7 @@ void loadCounterState() {
   g_lastImportWh = g_prefs.getLong64("lastimp", 0);
   g_lastExportWh = g_prefs.getLong64("lastexp", 0);
   g_haveCounters = g_prefs.getBool("have", false);
+  g_haveExportCounter = g_prefs.getBool("haveexp", false);
   g_lastPersistImportWh = g_lastImportWh;
   g_lastPersistExportWh = g_lastExportWh;
   g_prefs.end();
@@ -182,6 +195,7 @@ void persistCounterState() {
   g_prefs.putLong64("lastimp", g_lastImportWh);
   g_prefs.putLong64("lastexp", g_lastExportWh);
   g_prefs.putBool("have", g_haveCounters);
+  g_prefs.putBool("haveexp", g_haveExportCounter);
   g_prefs.end();
   g_lastPersistImportWh = g_lastImportWh;
   g_lastPersistExportWh = g_lastExportWh;
@@ -282,6 +296,7 @@ void updateEnergyCounters(const Reader &r, int64_t &importWh, int64_t &exportWh)
                     (long long)g_offsetExportWh);
     }
     g_lastExportWh = candidateExport;
+    g_haveExportCounter = true;
   }
 
   g_haveCounters = true;
@@ -332,6 +347,9 @@ bool buildEmStatus(char *out, size_t outSize, Reader *reader, int32_t &powerOut)
 
 bool buildEmDataStatus(char *out, size_t outSize, Reader *reader) {
   if (!reader || obi_na(reader->import_)) return false;
+  loadCounterState();
+  // If export has never been observed, omit EMData instead of fabricating a zero return counter.
+  if (obi_na(reader->export_) && !g_haveExportCounter) return false;
   int64_t importWh = 0, exportWh = 0;
   updateEnergyCounters(*reader, importWh, exportWh);
 
