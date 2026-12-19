@@ -29,7 +29,12 @@ bool g_udpStarted = false;
 bool g_prefsLoaded = false;
 uint32_t g_lastBindAttemptMs = 0;
 uint32_t g_requestCount = 0;
+uint32_t g_responseCount = 0;
+uint32_t g_noDataCount = 0;
+uint32_t g_unsupportedCount = 0;
+uint32_t g_sendFailureCount = 0;
 uint32_t g_lastRequestMs = 0;
+char g_lastMethod[64] = "";
 WebServer *g_httpServer = nullptr;
 
 char g_deviceId[40] = "";
@@ -401,42 +406,153 @@ bool buildRpcResult(const char *method, char *out, size_t outSize) {
   return false;
 }
 
-// Minimal bounded JSON field reader for Shelly RPC envelopes. Requests are small JSON objects;
-// method/id/src are extracted without bringing in a second JSON library or growing the heap.
+// Bounded JSON envelope reader. Only top-level RPC members are considered;
+// nested params, arrays and strings are skipped so a nested "method"/"id"/"src"
+// cannot shadow the actual request envelope.
+const char *skipJsonWhitespace(const char *p) {
+  while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+  return p;
+}
+
+bool parseJsonStringToken(const char *&p, const char **rawStart = nullptr, size_t *rawLength = nullptr) {
+  if (*p != '"') return false;
+  ++p;
+  const char *start = p;
+  bool escaped = false;
+  while (*p) {
+    const unsigned char c = (unsigned char)*p;
+    if (escaped) {
+      escaped = false;
+      ++p;
+      continue;
+    }
+    if (c == '\\') {
+      escaped = true;
+      ++p;
+      continue;
+    }
+    if (c == '"') {
+      if (rawStart) *rawStart = start;
+      if (rawLength) *rawLength = (size_t)(p - start);
+      ++p;
+      return true;
+    }
+    if (c < 0x20) return false;
+    ++p;
+  }
+  return false;
+}
+
+const char *skipJsonValue(const char *p) {
+  p = skipJsonWhitespace(p);
+  if (*p == '"') {
+    if (!parseJsonStringToken(p)) return nullptr;
+    return p;
+  }
+  if (*p == '{' || *p == '[') {
+    char closers[24];
+    uint8_t depth = 1;
+    closers[0] = (*p == '{') ? '}' : ']';
+    ++p;
+    while (*p) {
+      if (*p == '"') {
+        if (!parseJsonStringToken(p)) return nullptr;
+        continue;
+      }
+      if (*p == '{' || *p == '[') {
+        if (depth >= sizeof(closers)) return nullptr;
+        closers[depth++] = (*p == '{') ? '}' : ']';
+        ++p;
+        continue;
+      }
+      if (*p == '}' || *p == ']') {
+        if (depth == 0 || *p != closers[depth - 1]) return nullptr;
+        ++p;
+        if (--depth == 0) return p;
+        continue;
+      }
+      ++p;
+    }
+    return nullptr;
+  }
+
+  const char *start = p;
+  while (*p && *p != ',' && *p != '}' && *p != ']' &&
+         *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') ++p;
+  return (p == start) ? nullptr : p;
+}
+
 const char *findJsonValue(const char *json, const char *key) {
   if (!json || !key) return nullptr;
   const size_t keyLen = strlen(key);
-  const char *p = json;
+  const char *p = skipJsonWhitespace(json);
+  if (*p++ != '{') return nullptr;
+
   while (*p) {
-    if (*p != '"') { ++p; continue; }
-    const char *start = ++p;
-    bool escaped = false;
-    while (*p) {
-      if (escaped) { escaped = false; ++p; continue; }
-      if (*p == '\\') { escaped = true; ++p; continue; }
-      if (*p == '"') break;
+    p = skipJsonWhitespace(p);
+    if (*p == '}') return nullptr;
+    const char *rawKey = nullptr;
+    size_t rawKeyLen = 0;
+    if (!parseJsonStringToken(p, &rawKey, &rawKeyLen)) return nullptr;
+    p = skipJsonWhitespace(p);
+    if (*p++ != ':') return nullptr;
+    const char *value = skipJsonWhitespace(p);
+
+    if (rawKeyLen == keyLen && !memcmp(rawKey, key, keyLen)) return value;
+
+    p = skipJsonValue(value);
+    if (!p) return nullptr;
+    p = skipJsonWhitespace(p);
+    if (*p == ',') {
       ++p;
+      continue;
     }
-    if (!*p) return nullptr;
-    const char *end = p++;
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
-    if (*p == ':' && (size_t)(end - start) == keyLen && !strncmp(start, key, keyLen)) {
-      ++p;
-      while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
-      return p;
-    }
+    if (*p == '}') return nullptr;
+    return nullptr;
   }
   return nullptr;
 }
 
 bool readJsonString(const char *json, const char *key, char *out, size_t outSize) {
   const char *p = findJsonValue(json, key);
-  if (!p || *p != '"' || outSize < 2) return false;
+  if (!p || *p != '"' || !out || outSize < 2) return false;
   ++p;
   size_t used = 0;
-  while (*p && *p != '"' && used + 1 < outSize) {
-    if (*p == '\\' && p[1]) ++p;
-    out[used++] = *p++;
+  while (*p && *p != '"') {
+    unsigned char c = (unsigned char)*p++;
+    if (c == '\\') {
+      const char esc = *p++;
+      if (!esc) return false;
+      switch (esc) {
+        case '"': c = '"'; break;
+        case '\\': c = '\\'; break;
+        case '/': c = '/'; break;
+        case 'b': c = '\b'; break;
+        case 'f': c = '\f'; break;
+        case 'n': c = '\n'; break;
+        case 'r': c = '\r'; break;
+        case 't': c = '\t'; break;
+        case 'u': {
+          unsigned int code = 0;
+          for (uint8_t i = 0; i < 4; ++i) {
+            const char h = *p++;
+            if (!h) return false;
+            code <<= 4;
+            if (h >= '0' && h <= '9') code |= (unsigned int)(h - '0');
+            else if (h >= 'a' && h <= 'f') code |= (unsigned int)(h - 'a' + 10);
+            else if (h >= 'A' && h <= 'F') code |= (unsigned int)(h - 'A' + 10);
+            else return false;
+          }
+          // RPC method and source identifiers are ASCII tokens; reject other escaped code points.
+          if (code > 0x7F) return false;
+          c = (unsigned char)code;
+          break;
+        }
+        default: return false;
+      }
+    }
+    if (c < 0x20 || used + 1 >= outSize) return false;
+    out[used++] = (char)c;
   }
   if (*p != '"') return false;
   out[used] = '\0';
@@ -446,7 +562,12 @@ bool readJsonString(const char *json, const char *key, char *out, size_t outSize
 long readJsonLong(const char *json, const char *key, long fallback) {
   const char *p = findJsonValue(json, key);
   if (!p || (*p != '-' && (*p < '0' || *p > '9'))) return fallback;
-  return strtol(p, nullptr, 10);
+  char *end = nullptr;
+  const long value = strtol(p, &end, 10);
+  if (end == p) return fallback;
+  end = (char *)skipJsonWhitespace(end);
+  if (*end != ',' && *end != '}') return fallback;
+  return value;
 }
 
 void copySafeRpcSource(const char *raw, char *safe, size_t safeSize) {
@@ -467,22 +588,25 @@ bool isKnownMethodWithoutLiveData(const char *method) {
          !strcmp(method, "Shelly.GetComponents");
 }
 
-void buildRpcEnvelope(char *out, size_t outSize, long id, const char *source,
+bool buildRpcEnvelope(char *out, size_t outSize, long id, const char *source,
                       const char *result, const char *errorMethod = nullptr) {
+  if (!out || outSize == 0) return false;
   initIdentity();
+  int written = 0;
   if (errorMethod) {
-    const char *safeMethod = errorMethod;
-    snprintf(out, outSize,
+    written = snprintf(out, outSize,
       "{\"id\":%ld,\"src\":\"%s\",\"error\":{\"code\":-32601,\"message\":\"Method not found: %s\"}}",
-      id, g_deviceId, safeMethod);
+      id, g_deviceId, errorMethod);
   } else if (source && source[0]) {
-    snprintf(out, outSize,
+    written = snprintf(out, outSize,
       "{\"id\":%ld,\"src\":\"%s\",\"dst\":\"%s\",\"result\":%s}",
-      id, g_deviceId, source, result);
+      id, g_deviceId, source, result ? result : "null");
   } else {
-    snprintf(out, outSize,
-      "{\"id\":%ld,\"src\":\"%s\",\"result\":%s}", id, g_deviceId, result);
+    written = snprintf(out, outSize,
+      "{\"id\":%ld,\"src\":\"%s\",\"result\":%s}",
+      id, g_deviceId, result ? result : "null");
   }
+  return written > 0 && (size_t)written < outSize;
 }
 
 bool validMethodName(const char *method) {
@@ -519,26 +643,39 @@ void handleUdpPacket(int packetSize) {
   const uint16_t remotePort = g_udp.remotePort();
   ++g_requestCount;
   g_lastRequestMs = millis();
+  strlcpy(g_lastMethod, method, sizeof(g_lastMethod));
   const bool shouldLog = g_requestCount == 1 || g_requestCount % 100 == 0;
 
   char result[kResultSize] = "";
   char response[kResponseSize] = "";
   const bool ok = buildRpcResult(method, result, sizeof(result));
   if (!ok && isKnownMethodWithoutLiveData(method)) {
+    ++g_noDataCount;
     if (shouldLog) {
       Serial.printf("[shelly] UDP RPC #%lu %s from %s:%u ignored: no fresh reader value\n",
         (unsigned long)g_requestCount, method, remoteIp.toString().c_str(), remotePort);
     }
     return;  // don't report a false zero to the battery
   }
-  if (ok) buildRpcEnvelope(response, sizeof(response), id, safeSource, result);
-  else buildRpcEnvelope(response, sizeof(response), id, safeSource, nullptr, method);
+  if (!ok && !isKnownMethodWithoutLiveData(method)) ++g_unsupportedCount;
+  const bool envelopeOk = ok
+      ? buildRpcEnvelope(response, sizeof(response), id, safeSource, result)
+      : buildRpcEnvelope(response, sizeof(response), id, safeSource, nullptr, method);
+  if (!envelopeOk) {
+    ++g_sendFailureCount;
+    return;
+  }
 
   const size_t written = strlen(response);
-  if (written == 0 || written >= sizeof(response) || written > 1400) return;
+  if (written == 0 || written >= sizeof(response) || written > 1400) {
+    ++g_sendFailureCount;
+    return;
+  }
   g_udp.beginPacket(remoteIp, remotePort);
   g_udp.write((const uint8_t *)response, written);
   const bool sent = g_udp.endPacket() == 1;
+  if (sent) ++g_responseCount;
+  else ++g_sendFailureCount;
   if (shouldLog) {
     Serial.printf("[shelly] UDP RPC #%lu %s from %s:%u -> %s\n",
       (unsigned long)g_requestCount, method, remoteIp.toString().c_str(),
@@ -590,8 +727,13 @@ void handleHttpRpc() {
       "{\"error\":{\"code\":-32000,\"message\":\"No fresh OBI reader measurement\"}}");
     return;
   }
-  if (ok) buildRpcEnvelope(response, sizeof(response), id, safeSource, result);
-  else buildRpcEnvelope(response, sizeof(response), id, safeSource, nullptr, method);
+  const bool envelopeOk = ok
+      ? buildRpcEnvelope(response, sizeof(response), id, safeSource, result)
+      : buildRpcEnvelope(response, sizeof(response), id, safeSource, nullptr, method);
+  if (!envelopeOk) {
+    g_httpServer->send(500, "application/json", "{\"error\":{\"code\":-32603,\"message\":\"Response too large\"}}");
+    return;
+  }
   g_httpServer->send(ok ? 200 : 404, "application/json", response);
 }
 } // namespace
@@ -686,6 +828,11 @@ String shellyemu_status_json() {
   j += ",\"port\":" + String(kRpcPort);
   j += ",\"profile\":\"triphase_balanced_total\"";
   j += ",\"requests\":" + String(g_requestCount);
+  j += ",\"responses\":" + String(g_responseCount);
+  j += ",\"no_data_drops\":" + String(g_noDataCount);
+  j += ",\"unsupported_methods\":" + String(g_unsupportedCount);
+  j += ",\"send_failures\":" + String(g_sendFailureCount);
+  j += ",\"last_method\":" + (g_lastMethod[0] ? jsonQuote(String(g_lastMethod)) : String("null"));
   j += ",\"last_request_age_s\":" +
        String(g_lastRequestMs ? (long)((millis() - g_lastRequestMs) / 1000UL) : -1);
   if (r) {
