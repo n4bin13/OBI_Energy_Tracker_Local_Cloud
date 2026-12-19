@@ -1,21 +1,28 @@
-// shellyemu.cpp — Shelly Pro 3EM-compatible UDP meter endpoint for Marstek Jupiter.
+// shellyemu.cpp — Shelly Pro 3EM-compatible meter endpoint for Marstek Jupiter.
+// Protocol layout follows the field-tested Energy2Shelly_ESP implementation, while
+// the only available OBI measurement (aggregate grid power) is split evenly over 3 phases.
 #include "shellyemu.h"
 #include "reader.h"
 #include <WiFi.h>
 #include <WiFiUdp.h>
+#include <ESPmDNS.h>
 #include <Preferences.h>
+#include <WebServer.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 namespace {
 constexpr uint16_t kRpcPort = 1010;
-constexpr uint32_t kReaderStaleMs = 300000UL; // match OpenOBI EcoTracker's conservative default
-constexpr uint32_t kPersistIntervalMs = 3600000UL; // avoid frequent NVS writes
+constexpr uint32_t kReaderStaleMs = 300000UL;
+constexpr uint32_t kPersistIntervalMs = 3600000UL;
 constexpr uint32_t kPersistDeltaWh = 5000;
 constexpr size_t kPacketSize = 768;
-constexpr size_t kResultSize = 1250;
-constexpr size_t kResponseSize = 1450;
+constexpr size_t kResultSize = 1600;
+constexpr size_t kResponseSize = 1900;
+constexpr char kShellyVersion[] = "1.4.4";
+constexpr char kShellyFwId[] = "20241011-114455/1.4.4-g6d2a586";
 
 WiFiUDP g_udp;
 bool g_udpStarted = false;
@@ -23,6 +30,7 @@ bool g_prefsLoaded = false;
 uint32_t g_lastBindAttemptMs = 0;
 uint32_t g_requestCount = 0;
 uint32_t g_lastRequestMs = 0;
+WebServer *g_httpServer = nullptr;
 
 char g_deviceId[40] = "";
 char g_macUpper[13] = "";
@@ -43,8 +51,31 @@ void initIdentity() {
   WiFi.macAddress(mac);
   snprintf(g_macUpper, sizeof(g_macUpper), "%02X%02X%02X%02X%02X%02X",
            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-  snprintf(g_deviceId, sizeof(g_deviceId), "shellypro3em63-%02x%02x%02x%02x%02x%02x",
+  char macLower[13];
+  snprintf(macLower, sizeof(macLower), "%02x%02x%02x%02x%02x%02x",
            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  snprintf(g_deviceId, sizeof(g_deviceId), "shellypro3em-%s", macLower);
+}
+
+String jsonQuote(const String &value) {
+  String out;
+  out.reserve(value.length() + 8);
+  out += '"';
+  for (size_t i = 0; i < value.length(); ++i) {
+    const uint8_t c = (uint8_t)value[i];
+    if (c == '"' || c == '\\') {
+      out += '\\';
+      out += (char)c;
+    } else if (c < 0x20) {
+      char escaped[7];
+      snprintf(escaped, sizeof(escaped), "\\u%04x", c);
+      out += escaped;
+    } else {
+      out += (char)c;
+    }
+  }
+  out += '"';
+  return out;
 }
 
 void loadCounterState() {
@@ -75,34 +106,34 @@ void persistCounterState() {
   g_lastPersistMs = millis();
 }
 
-// Pick the freshest assigned reader with a valid cumulative import counter.
-// With the intended single-reader setup this is unambiguous; in multi-reader
-// setups it avoids selecting an old/stale array entry merely because it is first.
+bool livePower(const Reader &r, int32_t &powerW) {
+  uint32_t raw = r.power;
+  if (obi_na(raw)) raw = r.calcPower;
+  if (obi_na(raw)) return false;
+  powerW = (int32_t)raw;  // Reader stores signed watts in the uint32 telemetry field.
+  return true;
+}
+
+// Select the freshest assigned reader with usable live power. Energy counters are optional
+// for EM.GetStatus; EMData.GetStatus separately checks for a valid import counter.
 Reader *activeReader() {
   Reader *best = nullptr;
   uint32_t bestAge = UINT32_MAX;
   const uint32_t now = millis();
   for (int i = 0; i < MAX_READERS; ++i) {
     Reader &r = readers[i];
-    if (!r.used || !r.assigned || !r.haveData || obi_na(r.import_) || r.lastEnergyMs == 0) continue;
+    if (!r.used || !r.assigned || !r.haveData || r.lastEnergyMs == 0) continue;
     const uint32_t age = now - r.lastEnergyMs;
-    if (age > kReaderStaleMs || age >= bestAge) continue;
+    int32_t power = 0;
+    if (age > kReaderStaleMs || age >= bestAge || !livePower(r, power)) continue;
     best = &r;
     bestAge = age;
   }
   return best;
 }
 
-bool livePower(const Reader &r, int32_t &powerW) {
-  uint32_t raw = r.power;
-  if (obi_na(raw)) raw = r.calcPower;
-  if (obi_na(raw)) return false; // never turn a missing reading into a fictitious zero
-  powerW = (int32_t)raw;         // reader stores signed watts in the uint32 wire field
-  return true;
-}
-
-// Convert the reader's cumulative Wh counters into Shelly's monotonic Wh counters.
-// Offsets are ratcheted only when a source counter goes backwards (reader/meter swap).
+// Convert cumulative Wh counters into Shelly's monotonic counters. If the OBI reader's
+// counter is re-based after a meter swap, preserve continuity instead of making totals fall.
 void updateEnergyCounters(const Reader &r, int64_t &importWh, int64_t &exportWh) {
   loadCounterState();
   const bool firstSnapshot = !g_haveCounters;
@@ -119,8 +150,7 @@ void updateEnergyCounters(const Reader &r, int64_t &importWh, int64_t &exportWh)
   }
   g_lastImportWh = candidateImport;
 
-  // Some readers do not expose export energy. Preserve the last known value
-  // instead of treating the N/A sentinel as zero and manufacturing a jump.
+  // If export energy is not available, retain the last valid value; never manufacture a jump to zero.
   if (!obi_na(r.export_)) {
     const int64_t rawExport = (int64_t)r.export_;
     int64_t candidateExport = rawExport + g_offsetExportWh;
@@ -147,26 +177,31 @@ void updateEnergyCounters(const Reader &r, int64_t &importWh, int64_t &exportWh)
   }
 }
 
-bool buildEmStatus(char *out, size_t outSize, Reader *&readerOut, int32_t &powerOut) {
-  readerOut = activeReader();
-  if (!readerOut || !livePower(*readerOut, powerOut)) return false;
+bool buildEmStatus(char *out, size_t outSize, Reader *reader, int32_t &powerOut) {
+  if (!reader || !livePower(*reader, powerOut)) return false;
 
-  // OpenOBI exposes one aggregate grid-power value, not three independent phase
-  // measurements. Put the measured total on phase A and leave B/C at zero rather
-  // than inventing phase values. Shelly's power sign is +import / -export.
-  const double currentA = fabs((double)powerOut) / 230.0;
-  const double apparentVA = fabs((double)powerOut);
+  // Energy2Shelly's tested three-phase mode balances a single aggregate input across A/B/C.
+  // These are synthetic balanced phase values, NOT independent phase measurements from the OBI reader.
+  const double total = (double)powerOut;
+  const double phaseA = total / 3.0;
+  const double phaseB = total / 3.0;
+  const double phaseC = total - phaseA - phaseB;  // remainder keeps the total exact
+  const double currentA = phaseA / 230.0;
+  const double currentB = phaseB / 230.0;
+  const double currentC = phaseC / 230.0;
+  const double totalCurrent = total / 230.0;
+
   const int written = snprintf(out, outSize,
     "{\"id\":0,"
-    "\"a_current\":%.3f,\"a_voltage\":230.0,\"a_act_power\":%ld,\"a_aprt_power\":%.2f,\"a_pf\":1.0,\"a_freq\":50.0,"
-    "\"a_errors\":[],\"a_flags\":[],"
-    "\"b_current\":0.0,\"b_voltage\":0.0,\"b_act_power\":0.0,\"b_aprt_power\":0.0,\"b_pf\":0.0,\"b_freq\":0.0,"
-    "\"b_errors\":[],\"b_flags\":[],"
-    "\"c_current\":0.0,\"c_voltage\":0.0,\"c_act_power\":0.0,\"c_aprt_power\":0.0,\"c_pf\":0.0,\"c_freq\":0.0,"
-    "\"c_errors\":[],\"c_flags\":[],"
-    "\"n_current\":null,\"total_current\":%.3f,\"total_act_power\":%ld,\"total_aprt_power\":%.2f,"
+    "\"a_current\":%.2f,\"a_voltage\":230.0,\"a_act_power\":%.2f,\"a_aprt_power\":%.2f,\"a_pf\":1.0,\"a_freq\":50.0,"
+    "\"b_current\":%.2f,\"b_voltage\":230.0,\"b_act_power\":%.2f,\"b_aprt_power\":%.2f,\"b_pf\":1.0,\"b_freq\":50.0,"
+    "\"c_current\":%.2f,\"c_voltage\":230.0,\"c_act_power\":%.2f,\"c_aprt_power\":%.2f,\"c_pf\":1.0,\"c_freq\":50.0,"
+    "\"n_current\":null,\"total_current\":%.2f,\"total_act_power\":%ld,\"total_aprt_power\":%.2f,"
     "\"user_calibrated_phase\":[]}",
-    currentA, (long)powerOut, apparentVA, currentA, (long)powerOut, apparentVA);
+    currentA, phaseA, phaseA,
+    currentB, phaseB, phaseB,
+    currentC, phaseC, phaseC,
+    totalCurrent, (long)powerOut, total);
   return written > 0 && (size_t)written < outSize;
 }
 
@@ -174,132 +209,200 @@ bool buildEmDataStatus(char *out, size_t outSize, Reader *reader) {
   if (!reader || obi_na(reader->import_)) return false;
   int64_t importWh = 0, exportWh = 0;
   updateEnergyCounters(*reader, importWh, exportWh);
+
+  // Shelly Pro 3EM exposes cumulative energy per phase. Balance the aggregate Wh
+  // counters in the same way as the power values, keeping the total exact.
+  const double impA = (double)importWh / 3.0;
+  const double impB = (double)importWh / 3.0;
+  const double impC = (double)importWh - impA - impB;
+  const double expA = (double)exportWh / 3.0;
+  const double expB = (double)exportWh / 3.0;
+  const double expC = (double)exportWh - expA - expB;
+
   const int written = snprintf(out, outSize,
-    "{\"id\":0,\"a_total_act_energy\":%lld,\"a_total_act_ret_energy\":%lld,"
-    "\"b_total_act_energy\":0,\"b_total_act_ret_energy\":0,"
-    "\"c_total_act_energy\":0,\"c_total_act_ret_energy\":0,"
-    "\"total_act\":%lld,\"total_act_ret\":%lld}",
-    (long long)importWh, (long long)exportWh,
-    (long long)importWh, (long long)exportWh);
+    "{\"id\":0,\"a_total_act_energy\":%.2f,\"a_total_act_ret_energy\":%.2f,"
+    "\"b_total_act_energy\":%.2f,\"b_total_act_ret_energy\":%.2f,"
+    "\"c_total_act_energy\":%.2f,\"c_total_act_ret_energy\":%.2f,"
+    "\"total_act\":%.2f,\"total_act_ret\":%.2f}",
+    impA, expA, impB, expB, impC, expC,
+    (double)importWh, (double)exportWh);
+  return written > 0 && (size_t)written < outSize;
+}
+
+bool buildEmConfig(char *out, size_t outSize) {
+  const int written = snprintf(out, outSize,
+    "{\"id\":0,\"name\":null,\"blink_mode_selector\":\"active_energy\","
+    "\"phase_selector\":\"a\",\"monitor_phase_sequence\":true,\"reverse\":{},\"ct_type\":\"120A\"}");
   return written > 0 && (size_t)written < outSize;
 }
 
 bool buildDeviceInfo(char *out, size_t outSize) {
   initIdentity();
   const int written = snprintf(out, outSize,
-    "{\"name\":null,\"id\":\"%s\",\"mac\":\"%s\",\"slot\":0,"
-    "\"model\":\"SPEM-003CEBEU63\",\"gen\":2,"
-    "\"fw_id\":\"20261219-000000/1.7.5-openobi\",\"ver\":\"1.7.5\","
-    "\"app\":\"Pro3EM\",\"auth_en\":false,\"auth_domain\":null,"
-    "\"profile\":\"triphase\",\"provision\":\"complete\"}",
-    g_deviceId, g_macUpper);
+    "{\"id\":\"%s\",\"mac\":\"%s\",\"slot\":1,\"model\":\"SPEM-003CEBEU\","
+    "\"gen\":2,\"fw_id\":\"%s\",\"ver\":\"%s\",\"app\":\"Pro3EM\","
+    "\"auth_en\":false,\"auth_domain\":null,\"profile\":\"triphase\"}",
+    g_deviceId, g_macUpper, kShellyFwId, kShellyVersion);
+  return written > 0 && (size_t)written < outSize;
+}
+
+bool buildSysStatus(char *out, size_t outSize) {
+  initIdentity();
+  const time_t now = time(nullptr);
+  char timeText[6] = "00:00";
+  if (now > 0) {
+    struct tm tmNow;
+    localtime_r(&now, &tmNow);
+    strftime(timeText, sizeof(timeText), "%H:%M", &tmNow);
+  }
+  const int written = snprintf(out, outSize,
+    "{\"mac\":\"%s\",\"restart_required\":false,\"time\":\"%s\",\"unixtime\":%lld,"
+    "\"last_sync_ts\":%lld,\"uptime\":%lu,\"ram_size\":%lu,\"ram_free\":%lu,"
+    "\"fs_size\":%lu,\"fs_free\":%lu,\"cfg_rev\":10,\"kvs_rev\":2725,"
+    "\"schedule_rev\":0,\"webhook_rev\":0,\"btrelay_rev\":0,\"available_updates\":{}}",
+    g_macUpper, timeText, (long long)now, (long long)now,
+    (unsigned long)(millis() / 1000UL),
+    (unsigned long)ESP.getHeapSize(), (unsigned long)ESP.getFreeHeap(),
+    (unsigned long)ESP.getFlashChipSize(), (unsigned long)ESP.getFreeSketchSpace());
+  return written > 0 && (size_t)written < outSize;
+}
+
+bool buildWifiStatus(char *out, size_t outSize) {
+  if (WiFi.status() == WL_CONNECTED) {
+    const IPAddress ip = WiFi.localIP();
+    const String ssid = jsonQuote(WiFi.SSID());
+    const int written = snprintf(out, outSize,
+      "{\"sta_ip\":\"%u.%u.%u.%u\",\"status\":\"got ip\",\"ssid\":%s,\"rssi\":%d,\"ap_client_count\":0}",
+      (unsigned int)ip[0], (unsigned int)ip[1], (unsigned int)ip[2], (unsigned int)ip[3],
+      ssid.c_str(), WiFi.RSSI());
+    return written > 0 && (size_t)written < outSize;
+  }
+  const int written = snprintf(out, outSize,
+    "{\"sta_ip\":null,\"status\":\"connecting\",\"ssid\":null,\"bssid\":null,\"rssi\":0,\"ap_client_count\":0}");
+  return written > 0 && (size_t)written < outSize;
+}
+
+bool buildSysConfig(char *out, size_t outSize) {
+  initIdentity();
+  const IPAddress ip = WiFi.localIP();
+  const int written = snprintf(out, outSize,
+    "{\"device\":{\"name\":null,\"mac\":\"%s\",\"fw_id\":\"%s\",\"eco_mode\":false,"
+    "\"profile\":\"triphase\",\"discoverable\":false},"
+    "\"location\":{\"tz\":\"Europe/Berlin\",\"lat\":0.0,\"lon\":0.0},"
+    "\"debug\":{\"mqtt\":{\"enable\":false},\"websocket\":{\"enable\":false},\"udp\":{\"addr\":null}},"
+    "\"ui_data\":{},\"rpc_udp\":{\"dst_addr\":\"%u.%u.%u.%u\",\"listen_port\":%u},"
+    "\"sntp\":{\"server\":null},\"cfg_rev\":10}",
+    g_macUpper, kShellyFwId,
+    (unsigned int)ip[0], (unsigned int)ip[1], (unsigned int)ip[2], (unsigned int)ip[3],
+    (unsigned int)kRpcPort);
+  return written > 0 && (size_t)written < outSize;
+}
+
+bool buildShellyConfig(char *out, size_t outSize) {
+  char emConfig[256];
+  char sysConfig[900];
+  if (!buildEmConfig(emConfig, sizeof(emConfig)) ||
+      !buildSysConfig(sysConfig, sizeof(sysConfig))) return false;
+
+  const IPAddress ip = WiFi.localIP();
+  const IPAddress mask = WiFi.subnetMask();
+  const IPAddress gw = WiFi.gatewayIP();
+  const IPAddress dns = WiFi.dnsIP();
+  const String ssid = jsonQuote(WiFi.SSID());
+  const int written = snprintf(out, outSize,
+    "{\"ble\":{\"enable\":false},\"cloud\":{\"enable\":false,\"server\":null},"
+    "\"em:0\":%s,\"sys\":%s,"
+    "\"wifi\":{\"sta\":{\"ssid\":%s,\"is_open\":false,\"enable\":true,\"ipv4mode\":\"dhcp\","
+    "\"ip\":\"%u.%u.%u.%u\",\"netmask\":\"%u.%u.%u.%u\","
+    "\"gw\":\"%u.%u.%u.%u\",\"nameserver\":\"%u.%u.%u.%u\"},"
+    "\"ws\":{\"enable\":false,\"server\":null,\"ssl_ca\":\"ca.pem\"}}}",
+    emConfig, sysConfig, ssid.c_str(),
+    (unsigned int)ip[0], (unsigned int)ip[1], (unsigned int)ip[2], (unsigned int)ip[3],
+    (unsigned int)mask[0], (unsigned int)mask[1], (unsigned int)mask[2], (unsigned int)mask[3],
+    (unsigned int)gw[0], (unsigned int)gw[1], (unsigned int)gw[2], (unsigned int)gw[3],
+    (unsigned int)dns[0], (unsigned int)dns[1], (unsigned int)dns[2], (unsigned int)dns[3]);
+  return written > 0 && (size_t)written < outSize;
+}
+
+bool buildShellyStatus(char *out, size_t outSize, Reader *reader, int32_t power) {
+  char em[768];
+  char emdata[512];
+  char sys[640];
+  char wifi[256];
+  if (!buildEmStatus(em, sizeof(em), reader, power) ||
+      !buildEmDataStatus(emdata, sizeof(emdata), reader) ||
+      !buildSysStatus(sys, sizeof(sys)) ||
+      !buildWifiStatus(wifi, sizeof(wifi))) return false;
+
+  double temperature = 25.0;
+#ifdef ESP32
+  temperature = temperatureRead();
+#endif
+  const int written = snprintf(out, outSize,
+    "{\"ble\":{},\"bthome\":{},\"cloud\":{\"connected\":false},"
+    "\"em:0\":%s,\"emdata:0\":%s,\"eth\":{\"ip\":null,\"ip6\":null},\"modbus\":{},"
+    "\"mqtt\":{\"connected\":false},\"sys\":%s,"
+    "\"temperature:0\":{\"id\":0,\"tC\":%.2f,\"tF\":%.2f},\"wifi\":%s}",
+    em, emdata, sys, temperature, (temperature * 9.0 / 5.0) + 32.0, wifi);
   return written > 0 && (size_t)written < outSize;
 }
 
 bool buildRpcResult(const char *method, char *out, size_t outSize) {
   Reader *reader = activeReader();
   int32_t power = 0;
-  char em[700];
-  char emdata[320];
   const bool havePower = reader && livePower(*reader, power);
 
   if (!strcmp(method, "Shelly.GetDeviceInfo")) return buildDeviceInfo(out, outSize);
-
+  if (!strcmp(method, "Shelly.GetStatus")) {
+    if (!havePower) return false;
+    return buildShellyStatus(out, outSize, reader, power);
+  }
+  if (!strcmp(method, "Shelly.GetConfig")) return buildShellyConfig(out, outSize);
+  if (!strcmp(method, "Shelly.ListMethods")) {
+    const int written = snprintf(out, outSize,
+      "{\"methods\":[\"EM.GetStatus\",\"EM.GetConfig\",\"EMData.GetStatus\","
+      "\"Shelly.GetComponents\",\"Shelly.GetConfig\",\"Shelly.GetDeviceInfo\","
+      "\"Shelly.GetStatus\",\"Sys.GetConfig\",\"Sys.GetStatus\",\"WiFi.GetStatus\"]}");
+    return written > 0 && (size_t)written < outSize;
+  }
   if (!strcmp(method, "EM.GetStatus")) {
     if (!havePower) return false;
-    Reader *used = nullptr;
-    return buildEmStatus(out, outSize, used, power);
+    return buildEmStatus(out, outSize, reader, power);
   }
-
-  if (!strcmp(method, "EMData.GetStatus")) {
-    if (!buildEmDataStatus(out, outSize, reader)) return false;
-    return true;
-  }
-
-  if (!strcmp(method, "EM.GetConfig")) {
-    const int n = snprintf(out, outSize,
-      "{\"id\":0,\"name\":null,\"blink_mode_selector\":\"active_energy\","
-      "\"phase_selector\":\"all\",\"monitor_phase_sequence\":false,"
-      "\"ct_type\":\"3x63A\",\"reverse\":{}}");
-    return n > 0 && (size_t)n < outSize;
-  }
-
-  if (!strcmp(method, "Shelly.ListMethods")) {
-    const int n = snprintf(out, outSize,
-      "{\"methods\":[\"Shelly.GetDeviceInfo\",\"Shelly.GetStatus\",\"Shelly.GetConfig\","
-      "\"Shelly.GetComponents\",\"Shelly.ListMethods\",\"EM.GetStatus\",\"EM.GetConfig\","
-      "\"EMData.GetStatus\",\"Sys.GetStatus\",\"Sys.GetConfig\",\"WiFi.GetStatus\"]}");
-    return n > 0 && (size_t)n < outSize;
-  }
+  if (!strcmp(method, "EMData.GetStatus")) return buildEmDataStatus(out, outSize, reader);
+  if (!strcmp(method, "EM.GetConfig")) return buildEmConfig(out, outSize);
+  if (!strcmp(method, "Sys.GetConfig")) return buildSysConfig(out, outSize);
+  if (!strcmp(method, "Sys.GetStatus")) return buildSysStatus(out, outSize);
+  if (!strcmp(method, "WiFi.GetStatus")) return buildWifiStatus(out, outSize);
 
   if (!strcmp(method, "Shelly.GetComponents")) {
-    if (!havePower || !buildEmStatus(em, sizeof(em), reader, power) ||
-        !buildEmDataStatus(emdata, sizeof(emdata), reader)) return false;
-    const int n = snprintf(out, outSize,
-      "{\"components\":[{\"key\":\"em:0\",\"status\":%s,\"config\":{\"id\":0}},"
+    if (!havePower) return false;
+    char em[768];
+    char emdata[512];
+    char emConfig[256];
+    if (!buildEmStatus(em, sizeof(em), reader, power) ||
+        !buildEmDataStatus(emdata, sizeof(emdata), reader) ||
+        !buildEmConfig(emConfig, sizeof(emConfig))) return false;
+    const int written = snprintf(out, outSize,
+      "{\"components\":[{\"key\":\"em:0\",\"status\":%s,\"config\":%s},"
       "{\"key\":\"emdata:0\",\"status\":%s,\"config\":{}}],"
-      "\"cfg_rev\":1,\"offset\":0,\"total\":2}", em, emdata);
-    return n > 0 && (size_t)n < outSize;
+      "\"cfg_rev\":1,\"offset\":0,\"total\":2}",
+      em, emConfig, emdata);
+    return written > 0 && (size_t)written < outSize;
   }
-
-  if (!strcmp(method, "Shelly.GetStatus")) {
-    if (!havePower || !buildEmStatus(em, sizeof(em), reader, power) ||
-        !buildEmDataStatus(emdata, sizeof(emdata), reader)) return false;
-    initIdentity();
-    const int n = snprintf(out, outSize,
-      "{\"em:0\":%s,\"emdata:0\":%s,"
-      "\"sys\":{\"mac\":\"%s\",\"restart_required\":false,\"time\":null,"
-      "\"unixtime\":null,\"uptime\":%lu,\"ram_free\":%u,\"fs_free\":0,"
-      "\"cfg_rev\":1,\"available_updates\":{},\"reset_reason\":1},"
-      "\"wifi\":{\"sta_ip\":\"%s\",\"status\":\"got ip\",\"ssid\":\"%s\",\"rssi\":%d},"
-      "\"cloud\":{\"connected\":false},\"mqtt\":{\"connected\":false},\"ws\":{\"connected\":false}}",
-      em, emdata, g_macUpper, (unsigned long)(millis()/1000UL),
-      (unsigned int)ESP.getFreeHeap(), WiFi.localIP().toString().c_str(),
-      WiFi.SSID().c_str(), WiFi.RSSI());
-    return n > 0 && (size_t)n < outSize;
+  if (!strcmp(method, "Script.GetCode")) {
+    const int written = snprintf(out, outSize, "{\"data\":\"\",\"left\":\"0\"}");
+    return written > 0 && (size_t)written < outSize;
   }
-
-  if (!strcmp(method, "Shelly.GetConfig")) {
-    initIdentity();
-    const int n = snprintf(out, outSize,
-      "{\"em:0\":{\"id\":0,\"name\":null},"
-      "\"sys\":{\"device\":{\"mac\":\"%s\",\"profile\":\"triphase\"},"
-      "\"rpc_udp\":{\"dst_addr\":null,\"listen_port\":1010}},"
-      "\"wifi\":{},\"cloud\":{},\"mqtt\":{},\"ws\":{\"enable\":false,\"server\":null},"
-      "\"modbus\":{\"enable\":false},\"ble\":{\"enable\":false}}", g_macUpper);
-    return n > 0 && (size_t)n < outSize;
+  if (!strcmp(method, "Script.List")) {
+    const int written = snprintf(out, outSize, "{\"scripts\":[]}");
+    return written > 0 && (size_t)written < outSize;
   }
-
-  if (!strcmp(method, "Sys.GetConfig")) {
-    initIdentity();
-    const int n = snprintf(out, outSize,
-      "{\"device\":{\"mac\":\"%s\",\"profile\":\"triphase\"},"
-      "\"rpc_udp\":{\"dst_addr\":null,\"listen_port\":1010}}", g_macUpper);
-    return n > 0 && (size_t)n < outSize;
-  }
-
-  if (!strcmp(method, "Sys.GetStatus")) {
-    initIdentity();
-    const int n = snprintf(out, outSize,
-      "{\"mac\":\"%s\",\"restart_required\":false,\"uptime\":%lu,"
-      "\"ram_free\":%u,\"available_updates\":{}}",
-      g_macUpper, (unsigned long)(millis()/1000UL), (unsigned int)ESP.getFreeHeap());
-    return n > 0 && (size_t)n < outSize;
-  }
-
-  if (!strcmp(method, "WiFi.GetStatus")) {
-    const int n = snprintf(out, outSize,
-      "{\"sta_ip\":\"%s\",\"status\":\"got ip\",\"ssid\":\"%s\",\"rssi\":%d}",
-      WiFi.localIP().toString().c_str(), WiFi.SSID().c_str(), WiFi.RSSI());
-    return n > 0 && (size_t)n < outSize;
-  }
-
   return false;
 }
 
-// Find a top-level-looking JSON member without pulling in another JSON library.
-// RPC requests are short, flat JSON envelopes; this parser handles whitespace,
-// escaped string characters, and arbitrary member order.
+// Minimal bounded JSON field reader for Shelly RPC envelopes. Requests are small JSON objects;
+// method/id/src are extracted without bringing in a second JSON library or growing the heap.
 const char *findJsonValue(const char *json, const char *key) {
   if (!json || !key) return nullptr;
   const size_t keyLen = strlen(key);
@@ -317,7 +420,7 @@ const char *findJsonValue(const char *json, const char *key) {
     if (!*p) return nullptr;
     const char *end = p++;
     while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
-    if (*p == ':' && (size_t)(end-start) == keyLen && !strncmp(start, key, keyLen)) {
+    if (*p == ':' && (size_t)(end - start) == keyLen && !strncmp(start, key, keyLen)) {
       ++p;
       while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
       return p;
@@ -364,6 +467,34 @@ bool isKnownMethodWithoutLiveData(const char *method) {
          !strcmp(method, "Shelly.GetComponents");
 }
 
+void buildRpcEnvelope(char *out, size_t outSize, long id, const char *source,
+                      const char *result, const char *errorMethod = nullptr) {
+  initIdentity();
+  if (errorMethod) {
+    const char *safeMethod = errorMethod;
+    snprintf(out, outSize,
+      "{\"id\":%ld,\"src\":\"%s\",\"error\":{\"code\":-32601,\"message\":\"Method not found: %s\"}}",
+      id, g_deviceId, safeMethod);
+  } else if (source && source[0]) {
+    snprintf(out, outSize,
+      "{\"id\":%ld,\"src\":\"%s\",\"dst\":\"%s\",\"result\":%s}",
+      id, g_deviceId, source, result);
+  } else {
+    snprintf(out, outSize,
+      "{\"id\":%ld,\"src\":\"%s\",\"result\":%s}", id, g_deviceId, result);
+  }
+}
+
+bool validMethodName(const char *method) {
+  if (!method || !method[0]) return false;
+  for (size_t i = 0; method[i]; ++i) {
+    const char c = method[i];
+    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+          (c >= '0' && c <= '9') || c == '.' || c == '_')) return false;
+  }
+  return true;
+}
+
 void handleUdpPacket(int packetSize) {
   uint8_t packet[kPacketSize];
   if (packetSize <= 0 || (size_t)packetSize >= sizeof(packet)) {
@@ -377,17 +508,10 @@ void handleUdpPacket(int packetSize) {
   char method[64] = "";
   char requestSource[64] = "";
   char safeSource[64] = "";
-  if (!readJsonString((const char *)packet, "method", method, sizeof(method))) return;
+  if (!readJsonString((const char *)packet, "method", method, sizeof(method)) ||
+      !validMethodName(method)) return;
   const bool hasSource = readJsonString((const char *)packet, "src", requestSource, sizeof(requestSource));
   if (hasSource) copySafeRpcSource(requestSource, safeSource, sizeof(safeSource));
-
-  // Method names are protocol identifiers. Reject unexpected characters before
-  // inserting an unknown method name into a JSON error response.
-  for (size_t i = 0; method[i]; ++i) {
-    const char c = method[i];
-    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-          (c >= '0' && c <= '9') || c == '.' || c == '_')) return;
-  }
 
   initIdentity();
   const long id = readJsonLong((const char *)packet, "id", 0);
@@ -399,52 +523,76 @@ void handleUdpPacket(int packetSize) {
 
   char result[kResultSize] = "";
   char response[kResponseSize] = "";
-
   const bool ok = buildRpcResult(method, result, sizeof(result));
   if (!ok && isKnownMethodWithoutLiveData(method)) {
-    // No fresh meter reading is available. Drop the measurement request rather
-    // than tell the battery that grid power is zero or that the method is absent.
     if (shouldLog) {
       Serial.printf("[shelly] UDP RPC #%lu %s from %s:%u ignored: no fresh reader value\n",
         (unsigned long)g_requestCount, method, remoteIp.toString().c_str(), remotePort);
     }
-    return;
+    return;  // don't report a false zero to the battery
   }
-  int written;
-  if (ok) {
-    if (safeSource[0]) {
-      written = snprintf(response, sizeof(response),
-        "{\"id\":%ld,\"src\":\"%s\",\"dst\":\"%s\",\"result\":%s}",
-        id, g_deviceId, safeSource, result);
-    } else {
-      written = snprintf(response, sizeof(response),
-        "{\"id\":%ld,\"src\":\"%s\",\"result\":%s}", id, g_deviceId, result);
-    }
-  } else {
-    if (safeSource[0]) {
-      written = snprintf(response, sizeof(response),
-        "{\"id\":%ld,\"src\":\"%s\",\"dst\":\"%s\",\"error\":{\"code\":404,\"message\":\"No handler for %s\"}}",
-        id, g_deviceId, safeSource, method);
-    } else {
-      written = snprintf(response, sizeof(response),
-        "{\"id\":%ld,\"src\":\"%s\",\"error\":{\"code\":404,\"message\":\"No handler for %s\"}}",
-        id, g_deviceId, method);
-    }
-  }
+  if (ok) buildRpcEnvelope(response, sizeof(response), id, safeSource, result);
+  else buildRpcEnvelope(response, sizeof(response), id, safeSource, nullptr, method);
 
-  if (written <= 0 || (size_t)written >= sizeof(response)) return;
-  // Shelly replies in one UDP datagram. Marstek's requests are small; cap
-  // responses conservatively so no IP fragmentation is needed.
-  if (written > 1400) return;
-
+  const size_t written = strlen(response);
+  if (written == 0 || written >= sizeof(response) || written > 1400) return;
   g_udp.beginPacket(remoteIp, remotePort);
-  g_udp.write((const uint8_t *)response, (size_t)written);
+  g_udp.write((const uint8_t *)response, written);
   const bool sent = g_udp.endPacket() == 1;
   if (shouldLog) {
     Serial.printf("[shelly] UDP RPC #%lu %s from %s:%u -> %s\n",
       (unsigned long)g_requestCount, method, remoteIp.toString().c_str(),
       remotePort, sent ? "reply sent" : "reply failed");
   }
+}
+
+void sendHttpMethod(const char *method) {
+  if (!g_httpServer) return;
+  char result[kResultSize] = "";
+  if (buildRpcResult(method, result, sizeof(result))) {
+    g_httpServer->send(200, "application/json", result);
+    return;
+  }
+  if (isKnownMethodWithoutLiveData(method)) {
+    g_httpServer->send(503, "application/json",
+      "{\"error\":{\"code\":-32000,\"message\":\"No fresh OBI reader measurement\"}}");
+  } else {
+    g_httpServer->send(404, "application/json",
+      "{\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}");
+  }
+}
+
+void handleHttpRpc() {
+  if (!g_httpServer) return;
+  const String body = g_httpServer->arg("plain");
+  if (body.length() == 0 || body.length() >= kPacketSize) {
+    g_httpServer->send(400, "application/json",
+      "{\"error\":{\"code\":-32600,\"message\":\"Invalid request\"}}");
+    return;
+  }
+  char method[64] = "";
+  char requestSource[64] = "";
+  char safeSource[64] = "";
+  if (!readJsonString(body.c_str(), "method", method, sizeof(method)) || !validMethodName(method)) {
+    g_httpServer->send(400, "application/json",
+      "{\"error\":{\"code\":-32600,\"message\":\"Invalid request\"}}");
+    return;
+  }
+  if (readJsonString(body.c_str(), "src", requestSource, sizeof(requestSource))) {
+    copySafeRpcSource(requestSource, safeSource, sizeof(safeSource));
+  }
+  const long id = readJsonLong(body.c_str(), "id", 0);
+  char result[kResultSize] = "";
+  char response[kResponseSize] = "";
+  const bool ok = buildRpcResult(method, result, sizeof(result));
+  if (!ok && isKnownMethodWithoutLiveData(method)) {
+    g_httpServer->send(503, "application/json",
+      "{\"error\":{\"code\":-32000,\"message\":\"No fresh OBI reader measurement\"}}");
+    return;
+  }
+  if (ok) buildRpcEnvelope(response, sizeof(response), id, safeSource, result);
+  else buildRpcEnvelope(response, sizeof(response), id, safeSource, nullptr, method);
+  g_httpServer->send(ok ? 200 : 404, "application/json", response);
 }
 } // namespace
 
@@ -474,12 +622,10 @@ void shellyemu_service() {
     }
     return;
   }
-
   if (!g_udpStarted) shellyemu_init();
   if (!g_udpStarted) return;
 
-  // Drain a small burst per web-task iteration, but do not starve the
-  // existing HTTP, MQTT, history or LoRa services on this ESP32-C3 gateway.
+  // Service small bursts without starving HTTP, MQTT, history or LoRa processing.
   for (uint8_t i = 0; i < 4; ++i) {
     const int packetSize = g_udp.parsePacket();
     if (packetSize <= 0) break;
@@ -487,11 +633,56 @@ void shellyemu_service() {
   }
 }
 
+void shellyemu_register_http(WebServer *server) {
+  if (!server) return;
+  g_httpServer = server;
+  struct RpcRoute { const char *path; const char *method; };
+  static const RpcRoute routes[] = {
+    {"/rpc/EM.GetStatus", "EM.GetStatus"},
+    {"/rpc/EM.GetConfig", "EM.GetConfig"},
+    {"/rpc/EMData.GetStatus", "EMData.GetStatus"},
+    {"/rpc/Shelly.GetComponents", "Shelly.GetComponents"},
+    {"/rpc/Shelly.GetConfig", "Shelly.GetConfig"},
+    {"/rpc/Shelly.GetDeviceInfo", "Shelly.GetDeviceInfo"},
+    {"/rpc/Shelly.GetStatus", "Shelly.GetStatus"},
+    {"/rpc/Shelly.ListMethods", "Shelly.ListMethods"},
+    {"/rpc/Sys.GetConfig", "Sys.GetConfig"},
+    {"/rpc/Sys.GetStatus", "Sys.GetStatus"},
+    {"/rpc/WiFi.GetStatus", "WiFi.GetStatus"}
+  };
+  for (const RpcRoute &route : routes) {
+    const char *method = route.method;  // string literals have static lifetime
+    server->on(route.path, HTTP_GET, [method]() { sendHttpMethod(method); });
+  }
+  server->on("/rpc", HTTP_POST, []() { handleHttpRpc(); });
+}
+
+const char *shellyemu_mdns_hostname() {
+  initIdentity();
+  return g_deviceId;
+}
+
+void shellyemu_mdns_add_services() {
+  initIdentity();
+  // Same service types and TXT keys as Energy2Shelly_ESP's Pro 3EM advertisement.
+  MDNS.addService("http", "tcp", 80);
+  MDNS.addServiceTxt("http", "tcp", "arch", "esp8266");
+  MDNS.addServiceTxt("http", "tcp", "gen", "2");
+  MDNS.addServiceTxt("http", "tcp", "fw_id", kShellyFwId);
+  MDNS.addServiceTxt("http", "tcp", "id", g_deviceId);
+  MDNS.addService("shelly", "tcp", 80);
+  MDNS.addServiceTxt("shelly", "tcp", "arch", "esp8266");
+  MDNS.addServiceTxt("shelly", "tcp", "gen", "2");
+  MDNS.addServiceTxt("shelly", "tcp", "fw_id", kShellyFwId);
+  MDNS.addServiceTxt("shelly", "tcp", "id", g_deviceId);
+}
+
 String shellyemu_status_json() {
   Reader *r = activeReader();
   String j = "{\"enabled\":true";
   j += ",\"listening\":" + String(g_udpStarted ? "true" : "false");
   j += ",\"port\":" + String(kRpcPort);
+  j += ",\"profile\":\"triphase_balanced_total\"";
   j += ",\"requests\":" + String(g_requestCount);
   j += ",\"last_request_age_s\":" +
        String(g_lastRequestMs ? (long)((millis() - g_lastRequestMs) / 1000UL) : -1);
@@ -501,10 +692,15 @@ String shellyemu_status_json() {
     int32_t power = 0;
     j += ",\"reader_id\":\"" + String(handle) + "\"";
     j += ",\"reader_age_s\":" + String((millis() - r->lastEnergyMs) / 1000UL);
-    if (livePower(*r, power)) j += ",\"power_w\":" + String((long)power);
-    else j += ",\"power_w\":null";
+    if (livePower(*r, power)) {
+      j += ",\"power_w\":" + String((long)power);
+      j += ",\"synthetic_phase_power_w\":" + String((double)power / 3.0, 2);
+    } else {
+      j += ",\"power_w\":null";
+      j += ",\"synthetic_phase_power_w\":null";
+    }
   } else {
-    j += ",\"reader_id\":null,\"reader_age_s\":null,\"power_w\":null";
+    j += ",\"reader_id\":null,\"reader_age_s\":null,\"power_w\":null,\"synthetic_phase_power_w\":null";
   }
   j += "}";
   return j;
