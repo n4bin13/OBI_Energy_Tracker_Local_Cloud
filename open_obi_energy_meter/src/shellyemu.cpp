@@ -28,6 +28,9 @@ WiFiUDP g_udp;
 bool g_udpStarted = false;
 bool g_prefsLoaded = false;
 uint32_t g_lastBindAttemptMs = 0;
+uint32_t g_packetCount = 0;
+uint32_t g_invalidPacketCount = 0;
+uint32_t g_lastPacketMs = 0;
 uint32_t g_requestCount = 0;
 uint32_t g_responseCount = 0;
 uint32_t g_noDataCount = 0;
@@ -620,20 +623,29 @@ bool validMethodName(const char *method) {
 }
 
 void handleUdpPacket(int packetSize) {
+  ++g_packetCount;
+  g_lastPacketMs = millis();
   uint8_t packet[kPacketSize];
   if (packetSize <= 0 || (size_t)packetSize >= sizeof(packet)) {
+    ++g_invalidPacketCount;
     while (g_udp.available()) (void)g_udp.read();
     return;
   }
   const int len = g_udp.read(packet, sizeof(packet) - 1);
-  if (len <= 0) return;
+  if (len <= 0) {
+    ++g_invalidPacketCount;
+    return;
+  }
   packet[len] = '\0';
 
   char method[64] = "";
   char requestSource[64] = "";
   char safeSource[64] = "";
   if (!readJsonString((const char *)packet, "method", method, sizeof(method)) ||
-      !validMethodName(method)) return;
+      !validMethodName(method)) {
+    ++g_invalidPacketCount;
+    return;
+  }
   const bool hasSource = readJsonString((const char *)packet, "src", requestSource, sizeof(requestSource));
   if (hasSource) copySafeRpcSource(requestSource, safeSource, sizeof(safeSource));
 
@@ -827,6 +839,10 @@ String shellyemu_status_json() {
   j += ",\"listening\":" + String(g_udpStarted ? "true" : "false");
   j += ",\"port\":" + String(kRpcPort);
   j += ",\"profile\":\"triphase_balanced_total\"";
+  j += ",\"packets\":" + String(g_packetCount);
+  j += ",\"invalid_packets\":" + String(g_invalidPacketCount);
+  j += ",\"last_packet_age_s\":" +
+       String(g_lastPacketMs ? (long)((millis() - g_lastPacketMs) / 1000UL) : -1);
   j += ",\"requests\":" + String(g_requestCount);
   j += ",\"responses\":" + String(g_responseCount);
   j += ",\"no_data_drops\":" + String(g_noDataCount);
@@ -841,7 +857,10 @@ String shellyemu_status_json() {
     int32_t power = 0;
     j += ",\"reader_id\":\"" + String(handle) + "\"";
     j += ",\"reader_age_s\":" + String((millis() - r->lastEnergyMs) / 1000UL);
+    j += ",\"reader_interval_s\":" + String(r->setInterval ? r->setInterval : 25);
+    j += ",\"stale_limit_s\":" + String(kReaderStaleMs / 1000UL);
     if (livePower(*r, power)) {
+      j += ",\"power_source\":" + String(obi_na(r->power) ? "\"calculated\"" : "\"reported\"");
       j += ",\"power_w\":" + String((long)power);
       j += ",\"synthetic_phase_power_w\":" + String((double)power / 3.0, 2);
     } else {
@@ -849,7 +868,8 @@ String shellyemu_status_json() {
       j += ",\"synthetic_phase_power_w\":null";
     }
   } else {
-    j += ",\"reader_id\":null,\"reader_age_s\":null,\"power_w\":null,\"synthetic_phase_power_w\":null";
+    j += ",\"reader_id\":null,\"reader_age_s\":null,\"reader_interval_s\":null,\"stale_limit_s\":" + String(kReaderStaleMs / 1000UL);
+    j += ",\"power_source\":null,\"power_w\":null,\"synthetic_phase_power_w\":null";
   }
   j += "}";
   return j;
