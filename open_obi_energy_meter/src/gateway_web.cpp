@@ -4523,6 +4523,7 @@ void web_factory_reset() {
   { Preferences p; p.begin("obiassign", false); p.clear(); p.end(); }   // reader bindings (assigned/bound)
   { Preferences p; p.begin("obiival",   false); p.clear(); p.end(); }   // per-reader upload intervals
   { Preferences p; p.begin("obikey",    false); p.clear(); p.end(); }   // per-reader TEA keys (ECDH result)
+  { Preferences p; p.begin("obishelly", false); p.clear(); p.end(); }   // Shelly Pro 3EM counter continuity state
   if (g_fsOk) { LittleFS.format(); if (g_usingOtaHist) otaHist_format(); }  // wipe daily (always userdata) + raw
   Serial.println("[web] factory reset: WiFi + MQTT + login + bound readers + history cleared");
 }
