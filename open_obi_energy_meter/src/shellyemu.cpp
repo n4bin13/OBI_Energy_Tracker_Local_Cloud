@@ -844,7 +844,7 @@ String shellyemu_status_json() {
   j += ",\"last_packet_age_s\":" +
        String(g_lastPacketMs ? (long)((millis() - g_lastPacketMs) / 1000UL) : -1);
   j += ",\"requests\":" + String(g_requestCount);
-  j += ",\"responses\":" + String(g_responseCount);
+  j += ",\"replies_sent\":" + String(g_responseCount);
   j += ",\"no_data_drops\":" + String(g_noDataCount);
   j += ",\"unsupported_methods\":" + String(g_unsupportedCount);
   j += ",\"send_failures\":" + String(g_sendFailureCount);
