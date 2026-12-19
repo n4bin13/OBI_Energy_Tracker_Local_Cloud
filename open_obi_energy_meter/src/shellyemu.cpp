@@ -385,10 +385,10 @@ bool buildSysStatus(char *out, size_t outSize) {
   if (timeValid) {
     written = snprintf(out, outSize,
       "{\"mac\":\"%s\",\"restart_required\":false,\"time\":\"%s\",\"unixtime\":%lld,"
-      "\"last_sync_ts\":%lld,\"uptime\":%lu,\"ram_size\":%lu,\"ram_free\":%lu,"
+      "\"last_sync_ts\":null,\"uptime\":%lu,\"ram_size\":%lu,\"ram_free\":%lu,"
       "\"fs_size\":%lu,\"fs_free\":%lu,\"cfg_rev\":10,\"kvs_rev\":2725,"
       "\"schedule_rev\":0,\"webhook_rev\":0,\"btrelay_rev\":0,\"available_updates\":{}}",
-      g_macUpper, timeText, (long long)now, (long long)now,
+      g_macUpper, timeText, (long long)now,
       (unsigned long)(millis() / 1000UL),
       (unsigned long)ESP.getHeapSize(), (unsigned long)ESP.getFreeHeap(),
       (unsigned long)fsSize, (unsigned long)fsFree);
@@ -1105,7 +1105,8 @@ void servicePush() {
     return;
   }
   const size_t sentBytes = g_pushUdp.write((const uint8_t *)packet, (size_t)packetLength);
-  const bool sent = sentBytes == (size_t)packetLength && g_pushUdp.endPacket() == 1;
+  const int endResult = g_pushUdp.endPacket();
+  const bool sent = sentBytes == (size_t)packetLength && endResult == 1;
   if (sent) {
     ++g_pushCount;
     g_lastPushSentMs = nowMs;
