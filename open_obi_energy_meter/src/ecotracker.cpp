@@ -271,10 +271,10 @@ static void ecoMdnsStart(IPAddress ip) {
   ecoMdnsStop();
   const char *host = shellyemu_mdns_hostname();
   if (!MDNS.begin(host)) { Serial.println("[mdns] responder start FAILED"); return; }
-  MDNS.setInstanceName(host);
   shellyemu_mdns_add_services();  // _http._tcp and _shelly._tcp, matching Energy2Shelly_ESP
   if (g_ecoOn) {
     MDNS.addService("everhome", "tcp", 80);
+    mdns_service_instance_name_set("_everhome", "_tcp", ecoHostname());
     MDNS.addServiceTxt("everhome", "tcp", "ip", ip.toString().c_str());
     MDNS.addServiceTxt("everhome", "tcp", "serial", (const char *)g_ecoSerial);
     MDNS.addServiceTxt("everhome", "tcp", "productid", ECOTRACKER_PRODUCTID);
