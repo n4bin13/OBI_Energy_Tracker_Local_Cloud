@@ -1,4 +1,5 @@
-// Shelly Pro 3EM local JSON-RPC/UDP emulation (port 1010).
+// Shelly Pro 3EM-compatible local UDP RPC endpoint for Marstek Jupiter (listens on port 1010).
+// The Jupiter discovers the meter by subnet broadcast and expects a unicast JSON-RPC reply.
 #pragma once
 void shellyemu_init();
 void shellyemu_service();
