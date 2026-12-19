@@ -669,12 +669,12 @@ void shellyemu_mdns_add_services() {
   MDNS.addServiceTxt("http", "tcp", "arch", "esp8266");
   MDNS.addServiceTxt("http", "tcp", "gen", "2");
   MDNS.addServiceTxt("http", "tcp", "fw_id", kShellyFwId);
-  MDNS.addServiceTxt("http", "tcp", "id", g_deviceId);
+  MDNS.addServiceTxt("http", "tcp", "id", (const char *)g_deviceId);
   MDNS.addService("shelly", "tcp", 80);
   MDNS.addServiceTxt("shelly", "tcp", "arch", "esp8266");
   MDNS.addServiceTxt("shelly", "tcp", "gen", "2");
   MDNS.addServiceTxt("shelly", "tcp", "fw_id", kShellyFwId);
-  MDNS.addServiceTxt("shelly", "tcp", "id", g_deviceId);
+  MDNS.addServiceTxt("shelly", "tcp", "id", (const char *)g_deviceId);
 }
 
 String shellyemu_status_json() {
