@@ -476,8 +476,9 @@ services through the existing mDNS responder. The optional EcoTracker _everhome.
   answered. The gateway never reports a made-up zero that could cause the battery to regulate against false data.
 - Only one meter emulator should answer on UDP 1010 in a broadcast domain. A real Shelly Pro 3EM or another
   emulator listening on the same port can make the Jupiter's selection ambiguous.
- - For diagnosis, inspect `/api/status`: the `shelly_pro3em` object shows whether UDP 1010 is listening,
-  raw packets, invalid packets, parsed requests, sent replies, no-data drops, unsupported methods, the last RPC method,
+- For diagnosis, inspect `/api/status`: the `shelly_pro3em` object shows listener state, received and invalid
+  datagrams, parsed RPC requests, replies sent, no-data drops, unsupported methods, last method, selected reader,
+  configured reader interval, measured/calculated power source and the served total / synthetic phase value.
 
 The RPC surface mirrors the methods commonly queried from a Shelly Pro 3EM by Energy2Shelly, including
 EM.GetStatus, EMData.GetStatus, Shelly.GetDeviceInfo, Shelly.GetComponents and matching Sys/WiFi methods.
@@ -1086,8 +1087,9 @@ bereits vorhandenen mDNS-Responder an. Der optionale EcoTracker-Dienst _everhome
   regeln könnte.
 - Im Broadcast-Bereich sollte nur ein Zähleremulator auf UDP 1010 antworten. Ein echter Shelly Pro 3EM oder ein
   weiterer Emulator auf demselben Port kann die Auswahl des Jupiters mehrdeutig machen.
-  Alter der Anfragen, den ausgewählten Reader und den ausgegebenen Gesamt- sowie synthetischen Phasenwert.
-  Alter der Anfragen, den ausgewählten Reader und den ausgegebenen Gesamt- sowie synthetischen Phasenwert.
+- Zur Diagnose unter `/api/status` das Objekt `shelly_pro3em` prüfen. Es zeigt Listener-Status, empfangene und
+  ungültige Datagramme, gültige RPC-Anfragen, gesendete Antworten, verworfene Anfragen ohne Messwert, unbekannte
+  Methoden, die letzte RPC-Methode sowie Reader-ID, Meldeintervall und Messwertquelle.
 
 Die RPC-Oberfläche deckt die von Energy2Shelly üblichen Shelly-Pro-3EM-Methoden ab, darunter
 EM.GetStatus, EMData.GetStatus, Shelly.GetDeviceInfo, Shelly.GetComponents sowie passende Sys-/WiFi-Methoden.
