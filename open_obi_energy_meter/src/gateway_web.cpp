@@ -3464,6 +3464,7 @@ static void startServices() {
   // default, and answers 404 while disabled. The config endpoint stays behind the guard like the rest.
   server.on("/v1/json", HTTP_GET, eco_handle_v1json);
   server.on("/api/ecotracker", HTTP_POST, guard(eco_handle_cfg));
+  shellyemu_register_http(&server);  // Shelly Pro 3EM HTTP RPC parity (/rpc and /rpc/<method>), LAN-local
 #ifdef OBI_BTHOME
   server.on("/api/bthome", HTTP_GET, guard(bthome_status));
   server.on("/api/bthome", HTTP_POST, guard(bthome_configure));
