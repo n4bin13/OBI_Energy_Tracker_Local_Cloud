@@ -33,6 +33,15 @@ jobs:
           key: pio-${{ runner.os }}-${{ hashFiles('open_obi_energy_meter/platformio.ini') }}
           restore-keys: pio-${{ runner.os }}-
 
+      - name: Install host test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ libssl-dev
+          python -m pip install -r open_obi_energy_meter/tests/requirements.txt
+
+      - name: Run upstream host tests
+        run: python -m pytest open_obi_energy_meter/tests -q
+
       - name: Install PlatformIO
         run: python -m pip install --upgrade platformio
 
