@@ -186,6 +186,16 @@ button:disabled{opacity:.5;cursor:default}
   </div>
   <label id=lshstale>Messwert-Timeout (Sekunden, 0 = nie)</label><input id=shstale type=number min=0 max=65535 value=300>
   <label id=lshid>Shelly-Geräte-ID (leer = automatisch)</label><input id=shid maxlength=39 placeholder="shellypro3em-…">
+  <hr>
+  <label style="display:flex;align-items:center;gap:8px;margin-top:12px;cursor:pointer">
+   <input type=checkbox id=shpushon style="width:auto;margin:0"><span id=lshpushon>Unaufgeforderte Shelly-UDP-Updates</span></label>
+  <div class=grid>
+   <div><label id=lshpuship>Empfänger IPv4-Adresse</label><input id=shpuship type=text maxlength=15 placeholder="192.168.1.50"></div>
+   <div><label id=lshpushport>Empfänger-Port</label><input id=shpushport type=number min=1 max=65535 value=10101></div>
+   <div><label id=lshpushdst>RPC-Zielkennung</label><input id=shpushdst maxlength=39 value=homeassistant></div>
+   <div><label id=lshpushsec>Push-Intervall (Sekunden)</label><input id=shpushsec type=number min=1 max=3600 value=5></div>
+  </div>
+  <div class=msg id=shpushnote style="margin:4px 0 8px"></div>
   <div class=msg id=shidline style="margin-top:8px"></div>
   <div class=msg id=shdiag style="margin-top:6px"></div>
   <div class=row><button onclick=saveShelly()><span id=bsh>Speichern</span></button><span class=msg id=shmsg></span></div>
@@ -375,6 +385,12 @@ $('lshpf').textContent=t('Leistungsfaktor (PF, %)','Power factor (PF, %)');
 $('lshoffset').textContent=t('Leistungsoffset (W)','Power offset (W)');
 $('lshstale').textContent=t('Messwert-Timeout (Sekunden, 0 = nie)','Measurement timeout (seconds, 0 = never)');
 $('lshid').textContent=t('Shelly-Geräte-ID (leer = automatisch)','Shelly device ID (blank = automatic)');
+$('lshpushon').textContent=t('Unaufgeforderte Shelly-UDP-Updates aktivieren','Enable unsolicited Shelly UDP updates');
+$('lshpuship').textContent=t('Empfänger IPv4-Adresse','Receiver IPv4 address');
+$('lshpushport').textContent=t('Empfänger-Port','Receiver port');
+$('lshpushdst').textContent=t('RPC-Zielkennung (dst)','RPC destination ID (dst)');
+$('lshpushsec').textContent=t('Push-Intervall (Sekunden)','Push interval (seconds)');
+$('shpushnote').textContent=t('Sendet Shelly-NotifyStatus-Pakete an einen eigenen UDP-Listener. Standardmäßig aus. Der Marstek-Polling-Port 1010 bleibt unverändert. Home Assistant benötigt dafür einen UDP-Listener, z. B. über Node-RED oder eine eigene Integration; die native Shelly-Integration lauscht nicht automatisch auf diese Pakete.','Sends Shelly NotifyStatus packets to a separate UDP listener. Off by default. Marstek polling on port 1010 is unchanged. Home Assistant needs a UDP listener such as Node-RED or a custom integration; the native Shelly integration does not automatically listen for these packets.');
 $('bsh').textContent=t('Speichern','Save');
 $('hble').textContent=t('BTHome (verschlüsselte BLE-Leistungsausgabe)','BTHome (encrypted BLE power output)');
 $('lbleon').textContent=t('Aktiviert — Leistung verschlüsselt per Bluetooth senden','Enabled — broadcast power over Bluetooth, encrypted');
@@ -473,7 +489,11 @@ async function load(){try{
      $('shphases').value=String(sh.phase_count??3);$('shphase').value=String(sh.target_phase??0);
      $('shvolt').value=sh.voltage_v??230;$('shfreq').value=String(sh.frequency_hz??50);
      $('shpf').value=sh.pf_percent??100;$('shoffset').value=sh.power_offset_w??0;$('shstale').value=sh.stale_limit_s??300;
-     $('shid').value=sh.device_id_override||'';shSel=(sh.configured_reader&&sh.configured_reader!=='000000')?sh.configured_reader:'auto';
+     $('shid').value=sh.device_id_override||'';
+     $('shpushon').checked=!!sh.push_enabled;$('shpuship').value=sh.push_ip||'';
+     $('shpushport').value=sh.push_port||10101;$('shpushdst').value=sh.push_dst||'homeassistant';
+     $('shpushsec').value=sh.push_interval_s||5;
+     shSel=(sh.configured_reader&&sh.configured_reader!=='000000')?sh.configured_reader:'auto';
      const o=$('shreader');if(o.dataset.filled){o.value=shSel;if(!o.value)o.value='auto';}shPhaseChanged();}
     const stat=!sh.enabled?t('deaktiviert','disabled'):!sh.listening?t('aktiviert – UDP-Listener startet','enabled — UDP listener starting'):t('aktiv – lauscht auf UDP/1010','active — listening on UDP/1010');
     $('shstat').innerHTML=(sh.enabled?'<span class="dot on"></span>':'<span class="dot idle"></span>')+stat+
@@ -481,7 +501,8 @@ async function load(){try{
     $('shidline').innerHTML=t('Geräte-ID','Device ID')+': <code>'+esc(sh.device_id||'')+'</code> · '+t('RPC-Port','RPC port')+' <code>1010</code>';
     $('shdiag').innerHTML=t('Pakete','Packets')+' <code>'+sh.packets+'</code> · '+t('RPC-Anfragen','RPC requests')+' <code>'+sh.requests+'</code> · '+t('Antworten','Replies')+' <code>'+sh.replies_sent+'</code> · '+
       t('ungültig','invalid')+' <code>'+sh.invalid_packets+'</code> · '+t('ohne Messwert verworfen','no-data drops')+' <code>'+sh.no_data_drops+'</code> · '+
-      t('letzte Methode','Last method')+' <code>'+esc(sh.last_method||'–')+'</code> · '+t('letztes Paket vor','last packet')+' <code>'+sh.last_packet_age_s+' s</code>';
+      t('letzte Methode','Last method')+' <code>'+esc(sh.last_method||'–')+'</code> · '+t('letztes Paket vor','last packet')+' <code>'+sh.last_packet_age_s+' s</code> · '+
+      t('Push','Push')+' <code>'+(sh.push_enabled?(sh.push_sent+' / '+sh.push_failures+' '+t('Fehler','errors')):t('aus','off'))+'</code>';
    }
    $('tzstat').innerHTML=(s.time_valid?'<span class="dot on"></span>':'<span class="dot idle"></span>')+`${t('Gerätezeit','Device time')}: <code>${s.time||'?'}</code>`+(s.time_valid?'':` · ${t('noch nicht per NTP synchronisiert','not NTP-synced yet')}`);
   if(!tzc){tzc=true;$('tztext').value=s.tz||'';$('ntptext').value=s.ntp||'';$('tzsel').value=s.tz||'';if($('tzsel').value!==(s.tz||''))$('tzsel').value='';}
@@ -519,6 +540,8 @@ async function saveShelly(){const m=$('shmsg');m.textContent='…';
  b.set('src',$('shsrc').value);b.set('phases',$('shphases').value);b.set('target',$('shphase').value);
  b.set('volt',$('shvolt').value);b.set('freq',$('shfreq').value);b.set('pf',$('shpf').value);
  b.set('offset',$('shoffset').value);b.set('stale',$('shstale').value);b.set('devid',$('shid').value.trim());
+ b.set('push_on',$('shpushon').checked?'1':'0');b.set('push_ip',$('shpuship').value.trim());
+ b.set('push_port',$('shpushport').value);b.set('push_dst',$('shpushdst').value.trim());b.set('push_interval',$('shpushsec').value);
  try{const r=await(await fetch('/api/shelly',{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded'},body:b})).json();
   if(r.ok===false||typeof r.enabled==='undefined')throw Error(r.err||'config');
   m.textContent=t('gespeichert ✓','saved ✓');setTimeout(()=>m.textContent='',3000);shc=false;load();}
