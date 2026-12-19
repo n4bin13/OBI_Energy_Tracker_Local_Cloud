@@ -1068,16 +1068,25 @@ String shellyemu_status_json() {
     j += ",\"reader_age_s\":" + String((millis() - r->lastEnergyMs) / 1000UL);
     j += ",\"reader_interval_s\":" + String(r->setInterval ? r->setInterval : 25);
     if (livePower(*r, power)) {
+      double phaseA, phaseB, phaseC;
+      splitPhases((double)power, phaseA, phaseB, phaseC);
       j += ",\"power_source\":" + jsonQuote(powerSourceName(*r));
       j += ",\"power_w\":" + String((long)power);
-      j += ",\"synthetic_phase_power_w\":" + String((double)power / 3.0, 2);
+      // Keep the legacy field meaningful: phase-average in three-phase mode,
+      // actual active leg in single-phase mode. The explicit fields remove ambiguity.
+      j += ",\"synthetic_phase_power_w\":" +
+           String(g_phaseCount == 3 ? (double)power / 3.0 : (double)power, 2);
+      j += ",\"phase_a_power_w\":" + String(phaseA, 2);
+      j += ",\"phase_b_power_w\":" + String(phaseB, 2);
+      j += ",\"phase_c_power_w\":" + String(phaseC, 2);
     } else {
-      j += ",\"power_w\":null";
-      j += ",\"synthetic_phase_power_w\":null";
+      j += ",\"power_w\":null,\"synthetic_phase_power_w\":null";
+      j += ",\"phase_a_power_w\":null,\"phase_b_power_w\":null,\"phase_c_power_w\":null";
     }
   } else {
     j += ",\"reader_id\":null,\"reader_age_s\":null,\"reader_interval_s\":null";
     j += ",\"power_source\":null,\"power_w\":null,\"synthetic_phase_power_w\":null";
+    j += ",\"phase_a_power_w\":null,\"phase_b_power_w\":null,\"phase_c_power_w\":null";
   }
   j += "}";
   return j;
