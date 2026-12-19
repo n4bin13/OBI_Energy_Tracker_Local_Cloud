@@ -1,6 +1,11 @@
 name: Build Marstek-compatible OBI gateway
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build-marstek.yml"
+      - "open_obi_energy_meter/**"
   workflow_dispatch:
 
 permissions:
@@ -17,7 +22,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v7.1.0
         with:
-          python-version: '3.12'
+          python-version: "3.12"
 
       - name: Cache PlatformIO
         uses: actions/cache@v6.1.0
