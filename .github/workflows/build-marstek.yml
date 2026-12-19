@@ -38,6 +38,8 @@ jobs:
 
       - name: Build original OBI ESP32-C3 target
         working-directory: open_obi_energy_meter
+        env:
+          FW_VERSION_OVERRIDE: 1.2.95
         run: pio run -e obi_gateway_c3
 
       - name: Stage firmware and checksum
