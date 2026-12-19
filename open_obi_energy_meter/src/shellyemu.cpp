@@ -9,13 +9,13 @@
 #include <Preferences.h>
 #include <WebServer.h>
 #include <math.h>
+#include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
 namespace {
-constexpr uint16_t kRpcPort = 1010;
-constexpr uint32_t kReaderStaleMs = 300000UL;
+constexpr uint16_t kRpcPort = 1010;  // fixed for Marstek Jupiter discovery
 constexpr uint32_t kPersistIntervalMs = 3600000UL;
 constexpr uint32_t kPersistDeltaWh = 5000;
 constexpr size_t kPacketSize = 768;
@@ -26,7 +26,19 @@ constexpr char kShellyFwId[] = "20241011-114455/1.4.4-g6d2a586";
 
 WiFiUDP g_udp;
 bool g_udpStarted = false;
-bool g_prefsLoaded = false;
+bool g_prefsLoaded = false;           // energy-counter persistence
+bool g_configLoaded = false;
+bool g_enabled = true;                // preserve the existing always-on default
+uint8_t g_readerHandle[3] = {0, 0, 0}; // zero = automatically select freshest assigned reader
+uint8_t g_powerSource = 0;             // 0 auto, 1 reported, 2 calculated
+uint8_t g_phaseCount = 3;              // default: balanced three-phase
+uint8_t g_targetPhase = 0;              // used when phaseCount == 1: 0=L1, 1=L2, 2=L3
+uint16_t g_voltage = 230;
+uint8_t g_frequency = 50;
+uint8_t g_pfPercent = 100;
+int16_t g_powerOffsetW = 0;
+uint16_t g_staleSeconds = 300;         // 0 = never reject based on age
+char g_deviceIdOverride[40] = "";
 uint32_t g_lastBindAttemptMs = 0;
 uint32_t g_packetCount = 0;
 uint32_t g_invalidPacketCount = 0;
@@ -53,7 +65,37 @@ int64_t g_lastPersistExportWh = 0;
 bool g_haveCounters = false;
 uint32_t g_lastPersistMs = 0;
 
+bool validDeviceId(const char *id) {
+  if (!id || !id[0] || strlen(id) >= sizeof(g_deviceId)) return false;
+  for (const char *p = id; *p; ++p) {
+    const unsigned char c = (unsigned char)*p;
+    if (!(isalnum(c) || c == '-' || c == '_' || c == '.')) return false;
+  }
+  return true;
+}
+
+void loadConfig() {
+  if (g_configLoaded) return;
+  g_prefs.begin("obishelly", true);
+  g_enabled = g_prefs.getBool("enabled", true);
+  if (g_prefs.getBytes("reader", g_readerHandle, sizeof(g_readerHandle)) != sizeof(g_readerHandle))
+    memset(g_readerHandle, 0, sizeof(g_readerHandle));
+  g_powerSource = g_prefs.getUChar("src", 0); if (g_powerSource > 2) g_powerSource = 0;
+  g_phaseCount = g_prefs.getUChar("phases", 3); if (g_phaseCount != 1 && g_phaseCount != 3) g_phaseCount = 3;
+  g_targetPhase = g_prefs.getUChar("target", 0); if (g_targetPhase > 2) g_targetPhase = 0;
+  g_voltage = g_prefs.getUShort("volt", 230); if (g_voltage < 100 || g_voltage > 260) g_voltage = 230;
+  g_frequency = g_prefs.getUChar("freq", 50); if (g_frequency != 50 && g_frequency != 60) g_frequency = 50;
+  g_pfPercent = g_prefs.getUChar("pf", 100); if (g_pfPercent < 50 || g_pfPercent > 100) g_pfPercent = 100;
+  g_powerOffsetW = g_prefs.getShort("offset", 0);
+  if (g_powerOffsetW < -10000 || g_powerOffsetW > 10000) g_powerOffsetW = 0;
+  g_staleSeconds = g_prefs.getUShort("stale", 300);
+  { String id = g_prefs.getString("devid", ""); if (validDeviceId(id.c_str())) id.toCharArray(g_deviceIdOverride, sizeof(g_deviceIdOverride)); }
+  g_prefs.end();
+  g_configLoaded = true;
+}
+
 void initIdentity() {
+  loadConfig();
   if (g_deviceId[0]) return;
   uint8_t mac[6] = {0};
   WiFi.macAddress(mac);
@@ -62,7 +104,8 @@ void initIdentity() {
   char macLower[13];
   snprintf(macLower, sizeof(macLower), "%02x%02x%02x%02x%02x%02x",
            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-  snprintf(g_deviceId, sizeof(g_deviceId), "shellypro3em-%s", macLower);
+  if (g_deviceIdOverride[0]) strlcpy(g_deviceId, g_deviceIdOverride, sizeof(g_deviceId));
+  else snprintf(g_deviceId, sizeof(g_deviceId), "shellypro3em-%s", macLower);
 }
 
 String jsonQuote(const String &value) {
@@ -116,28 +159,66 @@ void persistCounterState() {
 
 bool livePower(const Reader &r, int32_t &powerW) {
   uint32_t raw = r.power;
-  if (obi_na(raw)) raw = r.calcPower;
+  if (g_powerSource == 1) raw = r.power;
+  else if (g_powerSource == 2) raw = r.calcPower;
+  else if (obi_na(raw)) raw = r.calcPower;
   if (obi_na(raw)) return false;
-  powerW = (int32_t)raw;  // Reader stores signed watts in the uint32 telemetry field.
+
+  // Match Energy2Shelly's power-offset option. This affects active power only, never
+  // cumulative Wh registers; avoid the reserved OBI "not available" sentinel.
+  int64_t adjusted = (int64_t)(int32_t)raw + (int64_t)g_powerOffsetW;
+  if (adjusted > 2147483646LL) adjusted = 2147483646LL;
+  if (adjusted < -2147483647LL) adjusted = -2147483647LL;
+  powerW = (int32_t)adjusted;
   return true;
 }
 
-// Select the freshest assigned reader with usable live power. Energy counters are optional
-// for EM.GetStatus; EMData.GetStatus separately checks for a valid import counter.
+const char *powerSourceName(const Reader &r) {
+  if (g_powerSource == 1) return "reported";
+  if (g_powerSource == 2) return "calculated";
+  return obi_na(r.power) ? "calculated" : "reported";
+}
+
+String readerHandleHex(const uint8_t h[3]) {
+  char b[7]; snprintf(b, sizeof(b), "%02X%02X%02X", h[0], h[1], h[2]); return String(b);
+}
+
+// Select an explicitly configured assigned reader, or the freshest assigned reader in Auto mode.
+// A manually selected reader never silently falls back to another meter if it goes offline.
 Reader *activeReader() {
+  loadConfig();
+  if (!g_enabled) return nullptr;
+  const bool automatic = !(g_readerHandle[0] || g_readerHandle[1] || g_readerHandle[2]);
   Reader *best = nullptr;
   uint32_t bestAge = UINT32_MAX;
   const uint32_t now = millis();
   for (int i = 0; i < MAX_READERS; ++i) {
     Reader &r = readers[i];
     if (!r.used || !r.assigned || !r.haveData || r.lastEnergyMs == 0) continue;
+    if (!automatic && memcmp(r.handle, g_readerHandle, 3) != 0) continue;
     const uint32_t age = now - r.lastEnergyMs;
+    if (g_staleSeconds && age > (uint32_t)g_staleSeconds * 1000UL) continue;
     int32_t power = 0;
-    if (age > kReaderStaleMs || age >= bestAge || !livePower(r, power)) continue;
+    if (!livePower(r, power)) continue;
+    if (!automatic) return &r;
+    if (age >= bestAge) continue;
     best = &r;
     bestAge = age;
   }
   return best;
+}
+
+void splitPhases(double total, double &a, double &b, double &c) {
+  a = b = c = 0.0;
+  if (g_phaseCount == 1) {
+    if (g_targetPhase == 0) a = total;
+    else if (g_targetPhase == 1) b = total;
+    else c = total;
+    return;
+  }
+  a = total / 3.0;
+  b = total / 3.0;
+  c = total - a - b;  // remainder keeps the aggregate exact
 }
 
 // Convert cumulative Wh counters into Shelly's monotonic counters. If the OBI reader's
@@ -188,28 +269,33 @@ void updateEnergyCounters(const Reader &r, int64_t &importWh, int64_t &exportWh)
 bool buildEmStatus(char *out, size_t outSize, Reader *reader, int32_t &powerOut) {
   if (!reader || !livePower(*reader, powerOut)) return false;
 
-  // Energy2Shelly's tested three-phase mode balances a single aggregate input across A/B/C.
-  // These are synthetic balanced phase values, NOT independent phase measurements from the OBI reader.
+  // Aggregate OBI power is either balanced across three synthetic phases or placed
+  // wholly on the selected phase. This is a mapping option, not true phase metering.
   const double total = (double)powerOut;
-  const double phaseA = total / 3.0;
-  const double phaseB = total / 3.0;
-  const double phaseC = total - phaseA - phaseB;  // remainder keeps the total exact
-  const double currentA = phaseA / 230.0;
-  const double currentB = phaseB / 230.0;
-  const double currentC = phaseC / 230.0;
-  const double totalCurrent = total / 230.0;
+  double phaseA, phaseB, phaseC;
+  splitPhases(total, phaseA, phaseB, phaseC);
+  const double voltage = (double)g_voltage;
+  const double pf = (double)g_pfPercent / 100.0;
+  const double apparentA = fabs(phaseA) / pf;
+  const double apparentB = fabs(phaseB) / pf;
+  const double apparentC = fabs(phaseC) / pf;
+  const double currentA = apparentA / voltage;
+  const double currentB = apparentB / voltage;
+  const double currentC = apparentC / voltage;
+  const double totalCurrent = (fabs(total) / pf) / voltage;
+  const double totalApparent = fabs(total) / pf;
 
   const int written = snprintf(out, outSize,
     "{\"id\":0,"
-    "\"a_current\":%.2f,\"a_voltage\":230.0,\"a_act_power\":%.2f,\"a_aprt_power\":%.2f,\"a_pf\":1.0,\"a_freq\":50.0,"
-    "\"b_current\":%.2f,\"b_voltage\":230.0,\"b_act_power\":%.2f,\"b_aprt_power\":%.2f,\"b_pf\":1.0,\"b_freq\":50.0,"
-    "\"c_current\":%.2f,\"c_voltage\":230.0,\"c_act_power\":%.2f,\"c_aprt_power\":%.2f,\"c_pf\":1.0,\"c_freq\":50.0,"
+    "\"a_current\":%.2f,\"a_voltage\":%u.0,\"a_act_power\":%.2f,\"a_aprt_power\":%.2f,\"a_pf\":%.2f,\"a_freq\":%u.0,"
+    "\"b_current\":%.2f,\"b_voltage\":%u.0,\"b_act_power\":%.2f,\"b_aprt_power\":%.2f,\"b_pf\":%.2f,\"b_freq\":%u.0,"
+    "\"c_current\":%.2f,\"c_voltage\":%u.0,\"c_act_power\":%.2f,\"c_aprt_power\":%.2f,\"c_pf\":%.2f,\"c_freq\":%u.0,"
     "\"n_current\":null,\"total_current\":%.2f,\"total_act_power\":%ld,\"total_aprt_power\":%.2f,"
     "\"user_calibrated_phase\":[]}",
-    currentA, phaseA, phaseA,
-    currentB, phaseB, phaseB,
-    currentC, phaseC, phaseC,
-    totalCurrent, (long)powerOut, total);
+    currentA, (unsigned)g_voltage, phaseA, apparentA, pf, (unsigned)g_frequency,
+    currentB, (unsigned)g_voltage, phaseB, apparentB, pf, (unsigned)g_frequency,
+    currentC, (unsigned)g_voltage, phaseC, apparentC, pf, (unsigned)g_frequency,
+    totalCurrent, (long)powerOut, totalApparent);
   return written > 0 && (size_t)written < outSize;
 }
 
@@ -218,14 +304,10 @@ bool buildEmDataStatus(char *out, size_t outSize, Reader *reader) {
   int64_t importWh = 0, exportWh = 0;
   updateEnergyCounters(*reader, importWh, exportWh);
 
-  // Shelly Pro 3EM exposes cumulative energy per phase. Balance the aggregate Wh
-  // counters in the same way as the power values, keeping the total exact.
-  const double impA = (double)importWh / 3.0;
-  const double impB = (double)importWh / 3.0;
-  const double impC = (double)importWh - impA - impB;
-  const double expA = (double)exportWh / 3.0;
-  const double expB = (double)exportWh / 3.0;
-  const double expC = (double)exportWh - expA - expB;
+  // Keep the Wh counters consistent with the selected phase profile.
+  double impA, impB, impC, expA, expB, expC;
+  splitPhases((double)importWh, impA, impB, impC);
+  splitPhases((double)exportWh, expA, expB, expC);
 
   const int written = snprintf(out, outSize,
     "{\"id\":0,\"a_total_act_energy\":%.2f,\"a_total_act_ret_energy\":%.2f,"
@@ -238,9 +320,10 @@ bool buildEmDataStatus(char *out, size_t outSize, Reader *reader) {
 }
 
 bool buildEmConfig(char *out, size_t outSize) {
+  const char phase = (g_phaseCount == 1) ? (char)('a' + g_targetPhase) : 'a';
   const int written = snprintf(out, outSize,
     "{\"id\":0,\"name\":null,\"blink_mode_selector\":\"active_energy\","
-    "\"phase_selector\":\"a\",\"monitor_phase_sequence\":true,\"reverse\":{},\"ct_type\":\"120A\"}");
+    "\"phase_selector\":\"%c\",\"monitor_phase_sequence\":true,\"reverse\":{},\"ct_type\":\"120A\"}", phase);
   return written > 0 && (size_t)written < outSize;
 }
 
@@ -356,6 +439,7 @@ bool buildShellyStatus(char *out, size_t outSize, Reader *reader, int32_t power)
 }
 
 bool buildRpcResult(const char *method, char *out, size_t outSize) {
+  loadConfig();
   Reader *reader = activeReader();
   int32_t power = 0;
   const bool havePower = reader && livePower(*reader, power);
@@ -697,6 +781,10 @@ void handleUdpPacket(int packetSize) {
 
 void sendHttpMethod(const char *method) {
   if (!g_httpServer) return;
+  if (!shellyemu_enabled()) {
+    g_httpServer->send(503, "application/json", "{\"error\":{\"code\":-32000,\"message\":\"Shelly emulator disabled\"}}");
+    return;
+  }
   char result[kResultSize] = "";
   if (buildRpcResult(method, result, sizeof(result))) {
     g_httpServer->send(200, "application/json", result);
@@ -713,6 +801,10 @@ void sendHttpMethod(const char *method) {
 
 void handleHttpRpc() {
   if (!g_httpServer) return;
+  if (!shellyemu_enabled()) {
+    g_httpServer->send(503, "application/json", "{\"error\":{\"code\":-32000,\"message\":\"Shelly emulator disabled\"}}");
+    return;
+  }
   const String body = g_httpServer->arg("plain");
   if (body.length() == 0 || body.length() >= kPacketSize) {
     g_httpServer->send(400, "application/json",
@@ -750,8 +842,103 @@ void handleHttpRpc() {
 }
 } // namespace
 
+void shellyemu_handle_cfg() {
+  if (!g_httpServer) return;
+  auto bad = [](const char *why) {
+    g_httpServer->send(400, "application/json", String("{\"ok\":false,\"err\":") + jsonQuote(why) + "}");
+  };
+  auto parseNumber = [](const String &raw, long minValue, long maxValue, long &value) -> bool {
+    if (!raw.length()) return false;
+    char *end = nullptr;
+    long parsed = strtol(raw.c_str(), &end, 10);
+    if (end == raw.c_str() || *end != '\0' || parsed < minValue || parsed > maxValue) return false;
+    value = parsed;
+    return true;
+  };
+
+  String enabledText = g_httpServer->arg("on");
+  if (enabledText != "0" && enabledText != "1" && enabledText != "true" && enabledText != "false") {
+    bad("enabled"); return;
+  }
+  const bool newEnabled = enabledText == "1" || enabledText == "true";
+  String readerText = g_httpServer->arg("reader");
+  readerText.trim();
+  uint8_t newReader[3] = {0, 0, 0};
+  if (readerText.length() && readerText != "auto") {
+    if (readerText.length() != 6) { bad("reader"); return; }
+    for (uint8_t i = 0; i < 3; ++i) {
+      const char a = readerText[i * 2], b = readerText[i * 2 + 1];
+      if (!isxdigit((unsigned char)a) || !isxdigit((unsigned char)b)) { bad("reader"); return; }
+      char pair[3] = {a, b, 0};
+      newReader[i] = (uint8_t)strtoul(pair, nullptr, 16);
+    }
+  }
+
+  long src, phases, target, voltage, frequency, pf, offset, stale;
+  if (!parseNumber(g_httpServer->arg("src"), 0, 2, src) ||
+      !parseNumber(g_httpServer->arg("phases"), 1, 3, phases) || (phases != 1 && phases != 3) ||
+      !parseNumber(g_httpServer->arg("target"), 0, 2, target) ||
+      !parseNumber(g_httpServer->arg("volt"), 100, 260, voltage) ||
+      !parseNumber(g_httpServer->arg("freq"), 50, 60, frequency) || (frequency != 50 && frequency != 60) ||
+      !parseNumber(g_httpServer->arg("pf"), 50, 100, pf) ||
+      !parseNumber(g_httpServer->arg("offset"), -10000, 10000, offset) ||
+      !parseNumber(g_httpServer->arg("stale"), 0, 65535, stale)) {
+    bad("range"); return;
+  }
+
+  String deviceId = g_httpServer->arg("devid");
+  deviceId.trim();
+  if (deviceId.length() && !validDeviceId(deviceId.c_str())) { bad("device_id"); return; }
+
+  const bool deviceIdChanged = deviceId != String(g_deviceIdOverride);
+  g_enabled = newEnabled;
+  memcpy(g_readerHandle, newReader, sizeof(g_readerHandle));
+  g_powerSource = (uint8_t)src;
+  g_phaseCount = (uint8_t)phases;
+  g_targetPhase = (uint8_t)target;
+  g_voltage = (uint16_t)voltage;
+  g_frequency = (uint8_t)frequency;
+  g_pfPercent = (uint8_t)pf;
+  g_powerOffsetW = (int16_t)offset;
+  g_staleSeconds = (uint16_t)stale;
+  deviceId.toCharArray(g_deviceIdOverride, sizeof(g_deviceIdOverride));
+  g_configLoaded = true;
+
+  if (deviceIdChanged) {
+    g_deviceId[0] = '\0';
+    initIdentity();  // eco_service() refreshes the mDNS service instance on its next pass
+  }
+
+  g_prefs.begin("obishelly", false);
+  g_prefs.putBool("enabled", g_enabled);
+  g_prefs.putBytes("reader", g_readerHandle, sizeof(g_readerHandle));
+  g_prefs.putUChar("src", g_powerSource);
+  g_prefs.putUChar("phases", g_phaseCount);
+  g_prefs.putUChar("target", g_targetPhase);
+  g_prefs.putUShort("volt", g_voltage);
+  g_prefs.putUChar("freq", g_frequency);
+  g_prefs.putUChar("pf", g_pfPercent);
+  g_prefs.putShort("offset", g_powerOffsetW);
+  g_prefs.putUShort("stale", g_staleSeconds);
+  g_prefs.putString("devid", g_deviceIdOverride);
+  g_prefs.end();
+
+  if (!g_enabled && g_udpStarted) {
+    g_udp.stop();
+    g_udpStarted = false;
+    Serial.println("[shelly] disabled; UDP listener stopped");
+  } else if (g_enabled) {
+    g_lastBindAttemptMs = 0;
+  }
+  Serial.printf("[shelly] config saved: %s, phases=%u, reader=%s, offset=%d W\n",
+                g_enabled ? "enabled" : "disabled", g_phaseCount,
+                readerText.length() ? readerText.c_str() : "auto", g_powerOffsetW);
+  g_httpServer->send(200, "application/json", shellyemu_status_json());
+}
+
 void shellyemu_init() {
-  if (WiFi.status() != WL_CONNECTED || g_udpStarted) return;
+  loadConfig();
+  if (!g_enabled || WiFi.status() != WL_CONNECTED || g_udpStarted) return;
   const uint32_t now = millis();
   if (g_lastBindAttemptMs && now - g_lastBindAttemptMs < 10000UL) return;
   g_lastBindAttemptMs = now;
@@ -768,7 +955,8 @@ void shellyemu_init() {
 }
 
 void shellyemu_service() {
-  if (WiFi.status() != WL_CONNECTED) {
+  loadConfig();
+  if (!g_enabled || WiFi.status() != WL_CONNECTED) {
     if (g_udpStarted) {
       g_udp.stop();
       g_udpStarted = false;
@@ -811,12 +999,18 @@ void shellyemu_register_http(WebServer *server) {
   server->on("/rpc", HTTP_POST, []() { handleHttpRpc(); });
 }
 
+bool shellyemu_enabled() {
+  loadConfig();
+  return g_enabled;
+}
+
 const char *shellyemu_mdns_hostname() {
   initIdentity();
   return g_deviceId;
 }
 
 void shellyemu_mdns_add_services() {
+  if (!shellyemu_enabled()) return;
   initIdentity();
   // Same service types and TXT keys as Energy2Shelly_ESP's Pro 3EM advertisement.
   MDNS.addService("http", "tcp", 80);
@@ -834,11 +1028,26 @@ void shellyemu_mdns_add_services() {
 }
 
 String shellyemu_status_json() {
+  loadConfig();
   Reader *r = activeReader();
-  String j = "{\"enabled\":true";
+  const bool automatic = !(g_readerHandle[0] || g_readerHandle[1] || g_readerHandle[2]);
+  String profile = g_phaseCount == 1 ? String("single_phase_L") + String((char)('1' + g_targetPhase))
+                                     : String("triphase_balanced_total");
+  String j = String("{\"enabled\":") + (g_enabled ? "true" : "false");
   j += ",\"listening\":" + String(g_udpStarted ? "true" : "false");
   j += ",\"port\":" + String(kRpcPort);
-  j += ",\"profile\":\"triphase_balanced_total\"";
+  j += ",\"profile\":" + jsonQuote(profile);
+  j += ",\"configured_reader\":" + jsonQuote(automatic ? "000000" : readerHandleHex(g_readerHandle).c_str());
+  j += ",\"src\":" + String(g_powerSource);
+  j += ",\"phase_count\":" + String(g_phaseCount);
+  j += ",\"target_phase\":" + String(g_targetPhase);
+  j += ",\"voltage_v\":" + String(g_voltage);
+  j += ",\"frequency_hz\":" + String(g_frequency);
+  j += ",\"pf_percent\":" + String(g_pfPercent);
+  j += ",\"power_offset_w\":" + String(g_powerOffsetW);
+  j += ",\"stale_limit_s\":" + String(g_staleSeconds);
+  j += ",\"device_id\":" + jsonQuote(shellyemu_mdns_hostname());
+  j += ",\"device_id_override\":" + jsonQuote(g_deviceIdOverride);
   j += ",\"packets\":" + String(g_packetCount);
   j += ",\"invalid_packets\":" + String(g_invalidPacketCount);
   j += ",\"last_packet_age_s\":" +
@@ -858,9 +1067,8 @@ String shellyemu_status_json() {
     j += ",\"reader_id\":\"" + String(handle) + "\"";
     j += ",\"reader_age_s\":" + String((millis() - r->lastEnergyMs) / 1000UL);
     j += ",\"reader_interval_s\":" + String(r->setInterval ? r->setInterval : 25);
-    j += ",\"stale_limit_s\":" + String(kReaderStaleMs / 1000UL);
     if (livePower(*r, power)) {
-      j += ",\"power_source\":" + String(obi_na(r->power) ? "\"calculated\"" : "\"reported\"");
+      j += ",\"power_source\":" + jsonQuote(powerSourceName(*r));
       j += ",\"power_w\":" + String((long)power);
       j += ",\"synthetic_phase_power_w\":" + String((double)power / 3.0, 2);
     } else {
@@ -868,7 +1076,7 @@ String shellyemu_status_json() {
       j += ",\"synthetic_phase_power_w\":null";
     }
   } else {
-    j += ",\"reader_id\":null,\"reader_age_s\":null,\"reader_interval_s\":null,\"stale_limit_s\":" + String(kReaderStaleMs / 1000UL);
+    j += ",\"reader_id\":null,\"reader_age_s\":null,\"reader_interval_s\":null";
     j += ",\"power_source\":null,\"power_w\":null,\"synthetic_phase_power_w\":null";
   }
   j += "}";

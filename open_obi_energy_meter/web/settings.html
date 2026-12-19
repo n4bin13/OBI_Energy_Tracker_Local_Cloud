@@ -164,7 +164,34 @@ button:disabled{opacity:.5;cursor:default}
   <div class=msg id=ecopairhint style="margin-top:6px"></div>
  </div>
 
- <div class=card id=cble style=display:none>
+ 
+ <div class=card id=csh>
+  <h3>🔌 <span id=hsh>Shelly Pro 3EM (Marstek Jupiter)</span></h3>
+  <div class=stat id=shstat>…</div>
+  <div class=msg id=shnote style="margin:2px 0 8px"></div>
+  <label style="display:flex;align-items:center;gap:8px;margin-top:12px;cursor:pointer">
+   <input type=checkbox id=shon style="width:auto;margin:0"><span id=lshon>Aktiviert</span></label>
+  <div class=grid>
+   <div><label id=lshreader>Reader</label><select id=shreader><option value=auto id=oshauto>Automatisch</option></select></div>
+   <div><label id=lshsrc>Leistungsquelle</label><select id=shsrc>
+    <option value=0 id=oshsrc0>Automatisch</option><option value=1 id=oshsrc1>Gemessen</option><option value=2 id=oshsrc2>Berechnet</option></select></div>
+   <div><label id=lshphases>Phasenmodus</label><select id=shphases onchange=shPhaseChanged()>
+    <option value=3 id=oshph3>Dreiphasig – gleichmäßig verteilen</option><option value=1 id=oshph1>Einphasig</option></select></div>
+   <div id=shphasewrap><label id=lshphase>Zielphase bei Einphasenbetrieb</label><select id=shphase>
+    <option value=0 id=oshL1>L1</option><option value=1 id=oshL2>L2</option><option value=2 id=oshL3>L3</option></select></div>
+   <div><label id=lshvolt>Spannung (V)</label><input id=shvolt type=number min=100 max=260 value=230></div>
+   <div><label id=lshfreq>Netzfrequenz</label><select id=shfreq><option value=50>50 Hz</option><option value=60>60 Hz</option></select></div>
+   <div><label id=lshpf>Leistungsfaktor (PF, %)</label><input id=shpf type=number min=50 max=100 value=100></div>
+   <div><label id=lshoffset>Leistungsoffset (W)</label><input id=shoffset type=number min=-10000 max=10000 value=0></div>
+  </div>
+  <label id=lshstale>Messwert-Timeout (Sekunden, 0 = nie)</label><input id=shstale type=number min=0 max=65535 value=300>
+  <label id=lshid>Shelly-Geräte-ID (leer = automatisch)</label><input id=shid maxlength=39 placeholder="shellypro3em-…">
+  <div class=msg id=shidline style="margin-top:8px"></div>
+  <div class=msg id=shdiag style="margin-top:6px"></div>
+  <div class=row><button onclick=saveShelly()><span id=bsh>Speichern</span></button><span class=msg id=shmsg></span></div>
+ </div>
+
+<div class=card id=cble style=display:none>
   <h3>📶 <span id=hble>BTHome (verschlüsselte BLE-Leistungsausgabe)</span></h3>
   <div class=stat id=blestat>…</div>
   <div class=msg id=blenote style="margin:2px 0 8px"></div>
@@ -329,6 +356,26 @@ $('lecoallow').textContent=t('Erlaubte Clients für /v1/json (leer = alle im Net
 $('ecoallowhint').textContent=t('Optional: IPv4-Adressen und/oder CIDR-Bereiche, kommagetrennt — z. B. die IP des STREAM. Andere Anfragen erhalten 403. Vorsicht bei DHCP: wechselt die IP des STREAM, wird er ausgesperrt — am besten eine feste Adresse im Router vergeben.','Optional: IPv4 addresses and/or CIDR ranges, comma-separated — e.g. the STREAM\'s IP. Other clients get 403. Mind DHCP: if the STREAM\'s IP changes it gets locked out — best give it a fixed address in the router.');
 $('beco').textContent=t('Speichern','Save');
 $('becopair').textContent=t('Kopplungsmodus (15 min)','Pairing mode (15 min)');
+$('hsh').textContent=t('Shelly Pro 3EM (Marstek Jupiter)','Shelly Pro 3EM (Marstek Jupiter)');
+$('lshon').textContent=t('Shelly-Emulation aktivieren','Enable Shelly emulation');
+$('shnote').textContent=t('Lokale Shelly-Pro-3EM-Emulation für den Marstek Jupiter. UDP-Port 1010 und Gen2-Profil bleiben aus Kompatibilitätsgründen fest. Die Phasenwerte werden aus der Gesamtleistung rechnerisch verteilt und sind keine echten Einzelphasenmessungen.','Local Shelly Pro 3EM emulation for the Marstek Jupiter. UDP port 1010 and the Gen2 profile stay fixed for compatibility. Phase values are calculated allocations from aggregate power, not real individual phase measurements.');
+$('lshreader').textContent=t('Reader / Zählerquelle','Reader / meter source');
+$('oshauto').textContent=t('Automatisch (aktuellster Reader)','Automatic (freshest reader)');
+$('lshsrc').textContent=t('Leistungsquelle','Power source');
+$('oshsrc0').textContent=t('Automatisch (gemessen, sonst berechnet)','Automatic (reported, else calculated)');
+$('oshsrc1').textContent=t('Nur gemessen','Reported only');
+$('oshsrc2').textContent=t('Nur berechnet','Calculated only');
+$('lshphases').textContent=t('Phasenmodus','Phase mode');
+$('oshph3').textContent=t('Dreiphasig – gleichmäßig verteilen','Three-phase — balanced allocation');
+$('oshph1').textContent=t('Einphasig','Single-phase');
+$('lshphase').textContent=t('Zielphase bei Einphasenbetrieb','Target phase in single-phase mode');
+$('lshvolt').textContent=t('Spannung (V)','Voltage (V)');
+$('lshfreq').textContent=t('Netzfrequenz','Grid frequency');
+$('lshpf').textContent=t('Leistungsfaktor (PF, %)','Power factor (PF, %)');
+$('lshoffset').textContent=t('Leistungsoffset (W)','Power offset (W)');
+$('lshstale').textContent=t('Messwert-Timeout (Sekunden, 0 = nie)','Measurement timeout (seconds, 0 = never)');
+$('lshid').textContent=t('Shelly-Geräte-ID (leer = automatisch)','Shelly device ID (blank = automatic)');
+$('bsh').textContent=t('Speichern','Save');
 $('hble').textContent=t('BTHome (verschlüsselte BLE-Leistungsausgabe)','BTHome (encrypted BLE power output)');
 $('lbleon').textContent=t('Aktiviert — Leistung verschlüsselt per Bluetooth senden','Enabled — broadcast power over Bluetooth, encrypted');
 $('blenote').textContent=t('Sendet die Leistung eines Readers als verschlüsselte BTHome-v2-Mitteilung — ein BLE-Advertisement unter dem Namen „OBI-PWR". Home Assistant findet das Gerät von selbst und fragt nach dem Bindkey; es wird nur gesendet, nie verbunden oder gekoppelt. Nach dem Einschalten ist einmalig ein Neustart nötig, weil Bluetooth seinen Arbeitsspeicher nur beim Start bekommen kann.','Broadcasts one reader\'s power as an encrypted BTHome v2 message — a BLE advertisement named "OBI-PWR". Home Assistant discovers it on its own and asks for the bindkey; it only ever broadcasts, never connects or pairs. Switching it on needs one reboot, because Bluetooth can only claim its memory at startup.');
@@ -355,7 +402,7 @@ $('lorawarn').textContent=t('Nur ändern, wenn ALLE Reader bereits mit der passe
 $('lorawarn9').textContent=t('⚠️ SF9 kostet deutlich mehr Sendezeit pro Übertragung (grob das 3,4-Fache) und damit spürbar mehr Akku beim Reader als SF7 — nur für Reader mit schwachem Empfang sinnvoll. Inoffizielle, ungetestete Anpassung der Reader-Firmware: Nutzung auf eigenes Risiko.','⚠️ SF9 costs noticeably more airtime per transmission (roughly 3.4×) and therefore meaningfully more reader battery than SF7 — only worth it for readers with a weak signal. An unofficial, off-label reader firmware patch: use at your own risk.');
 $('blorasave').textContent=t('Speichern','Save');
 let mqMax={host:63,user:63,pass:127,topic:47};   // firmware buffer limits; refreshed from /api/status
-let cfg=false,tzc=false,ghc=false,loraSfc=false,ftpc=false,ghBusy=false,ecoc=false,ecoSel='auto',ecoPairing=false,blec=false,bleSel='';
+let cfg=false,tzc=false,ghc=false,loraSfc=false,ftpc=false,ghBusy=false,ecoc=false,ecoSel='auto',ecoPairing=false,shc=false,shSel='auto',blec=false,bleSel='';
 function loraSfChanged(){$('lorawarn9').style.display=$('lorasf').value==='9'?'':'none';}
 async function load(){try{
   const s=await(await fetch('/api/status')).json();
@@ -421,7 +468,22 @@ async function load(){try{
     ?t('Kopplungsmodus aktiv — /v1/json antwortet mit 0 statt mit Fehlern, solange kein echter Messwert vorliegt (noch '+Math.max(1,Math.ceil((ec.pairing_left_s||0)/60))+' min, endet automatisch). Jetzt in der EcoFlow-App koppeln.',
        'Pairing mode active — /v1/json answers 0 instead of errors while no real reading is available ('+Math.max(1,Math.ceil((ec.pairing_left_s||0)/60))+' min left, ends automatically). Pair in the EcoFlow app now.')
     :'';}
-  $('tzstat').innerHTML=(s.time_valid?'<span class="dot on"></span>':'<span class="dot idle"></span>')+`${t('Gerätezeit','Device time')}: <code>${s.time||'?'}</code>`+(s.time_valid?'':` · ${t('noch nicht per NTP synchronisiert','not NTP-synced yet')}`);
+  if(s.shelly_pro3em){const sh=s.shelly_pro3em;
+    if(!shc){shc=true;$('shon').checked=sh.enabled!==false;$('shsrc').value=String(sh.src??0);
+     $('shphases').value=String(sh.phase_count??3);$('shphase').value=String(sh.target_phase??0);
+     $('shvolt').value=sh.voltage_v??230;$('shfreq').value=String(sh.frequency_hz??50);
+     $('shpf').value=sh.pf_percent??100;$('shoffset').value=sh.power_offset_w??0;$('shstale').value=sh.stale_limit_s??300;
+     $('shid').value=sh.device_id_override||'';shSel=(sh.configured_reader&&sh.configured_reader!=='000000')?sh.configured_reader:'auto';
+     const o=$('shreader');if(o.dataset.filled){o.value=shSel;if(!o.value)o.value='auto';}shPhaseChanged();}
+    const stat=!sh.enabled?t('deaktiviert','disabled'):!sh.listening?t('aktiviert – UDP-Listener startet','enabled — UDP listener starting'):t('aktiv – lauscht auf UDP/1010','active — listening on UDP/1010');
+    $('shstat').innerHTML=(sh.enabled?'<span class="dot on"></span>':'<span class="dot idle"></span>')+stat+
+      (sh.reader_id?' · Reader <code>'+esc(sh.reader_id)+'</code> · '+sh.power_w+' W':' · '+t('kein aktueller Readerwert','no current reader value'));
+    $('shidline').innerHTML=t('Geräte-ID','Device ID')+': <code>'+esc(sh.device_id||'')+'</code> · '+t('RPC-Port','RPC port')+' <code>1010</code>';
+    $('shdiag').innerHTML=t('Pakete','Packets')+' <code>'+sh.packets+'</code> · '+t('RPC-Anfragen','RPC requests')+' <code>'+sh.requests+'</code> · '+t('Antworten','Replies')+' <code>'+sh.replies_sent+'</code> · '+
+      t('ungültig','invalid')+' <code>'+sh.invalid_packets+'</code> · '+t('ohne Messwert verworfen','no-data drops')+' <code>'+sh.no_data_drops+'</code> · '+
+      t('letzte Methode','Last method')+' <code>'+esc(sh.last_method||'–')+'</code> · '+t('letztes Paket vor','last packet')+' <code>'+sh.last_packet_age_s+' s</code>';
+   }
+   $('tzstat').innerHTML=(s.time_valid?'<span class="dot on"></span>':'<span class="dot idle"></span>')+`${t('Gerätezeit','Device time')}: <code>${s.time||'?'}</code>`+(s.time_valid?'':` · ${t('noch nicht per NTP synchronisiert','not NTP-synced yet')}`);
   if(!tzc){tzc=true;$('tztext').value=s.tz||'';$('ntptext').value=s.ntp||'';$('tzsel').value=s.tz||'';if($('tzsel').value!==(s.tz||''))$('tzsel').value='';}
 }catch(e){}}
 function tzPick(){const v=$('tzsel').value;if(v)$('tztext').value=v;}
@@ -434,14 +496,16 @@ async function saveNumFmt(){const m=$('numfmtmsg');m.textContent='…';try{const
 // One /api/readers round trip fills both reader pickers (EcoTracker and BTHome). Only assigned meters
 // are offered: neither feature can publish a reader the gateway is not bound to.
 async function loadReaders(){try{const rs=await(await fetch('/api/readers')).json();
- const o=$('ecordr'),ob=$('blerdr');
+ const o=$('ecordr'),ob=$('blerdr'),os=$('shreader');
  ob.innerHTML='';const ph=document.createElement('option');ph.value='';
  ph.textContent=t('— Reader wählen —','— pick a reader —');ob.appendChild(ph);
  rs.filter(r=>r.assigned).forEach(r=>{const label=r.id+(r.name?' — '+r.name:'');
   const op=document.createElement('option');op.value=r.id;op.textContent=label;o.appendChild(op);
-  const opb=document.createElement('option');opb.value=r.id;opb.textContent=label;ob.appendChild(opb);});
+  const opb=document.createElement('option');opb.value=r.id;opb.textContent=label;ob.appendChild(opb);
+  const ops=document.createElement('option');ops.value=r.id;ops.textContent=label;os.appendChild(ops);});
  o.dataset.filled=1;o.value=ecoSel;if(!o.value)o.value='auto';
- ob.dataset.filled=1;ob.value=bleSel;}catch(e){}}
+ ob.dataset.filled=1;ob.value=bleSel;
+ os.dataset.filled=1;os.value=shSel;if(!os.value)os.value='auto';}catch(e){}}
 async function saveEco(){const m=$('ecomsg');m.textContent='…';
  const b=new URLSearchParams();b.set('on',$('ecoon').checked?'1':'0');b.set('reader',$('ecordr').value||'auto');
  b.set('src',$('ecosrc').value);b.set('stale',$('ecostale').value===''?300:$('ecostale').value);b.set('allow',$('ecoallow').value.trim());b.set('phase',$('ecoph').value);
@@ -449,6 +513,16 @@ async function saveEco(){const m=$('ecomsg');m.textContent='…';
   if(r.err==='allow'){m.textContent=t('Allowlist ungültig — nur IPv4-Adressen / CIDR, kommagetrennt','invalid allowlist — IPv4 addresses / CIDR only, comma-separated');return;}
   if(typeof r.enabled==='undefined')throw Error();m.textContent=t('gespeichert ✓','saved ✓');setTimeout(()=>m.textContent='',3000);ecoc=false;load();}
  catch(e){m.textContent=t('Speichern fehlgeschlagen','save failed');}}
+function shPhaseChanged(){$('shphasewrap').style.display=$('shphases').value==='1'?'':'none';}
+async function saveShelly(){const m=$('shmsg');m.textContent='…';
+ const b=new URLSearchParams();b.set('on',$('shon').checked?'1':'0');b.set('reader',$('shreader').value||'auto');
+ b.set('src',$('shsrc').value);b.set('phases',$('shphases').value);b.set('target',$('shphase').value);
+ b.set('volt',$('shvolt').value);b.set('freq',$('shfreq').value);b.set('pf',$('shpf').value);
+ b.set('offset',$('shoffset').value);b.set('stale',$('shstale').value);b.set('devid',$('shid').value.trim());
+ try{const r=await(await fetch('/api/shelly',{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded'},body:b})).json();
+  if(r.ok===false||typeof r.enabled==='undefined')throw Error(r.err||'config');
+  m.textContent=t('gespeichert ✓','saved ✓');setTimeout(()=>m.textContent='',3000);shc=false;load();}
+ catch(e){m.textContent=t('Speichern fehlgeschlagen: ','Save failed: ')+(e.message||'');}}
 async function ecoPair(){const m=$('ecomsg');m.textContent='…';
  try{const r=await(await fetch('/api/ecotracker',{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded'},body:'pairing='+(ecoPairing?'0':'1')})).json();
   if(typeof r.pairing==='undefined')throw Error();m.textContent='';ecoc=false;load();}

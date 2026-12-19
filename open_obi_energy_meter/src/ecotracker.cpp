@@ -55,6 +55,8 @@ static bool     g_haveLast = false;
 // static-IP setting being turned on), otherwise EcoFlow keeps polling an address we no longer hold.
 static bool      g_mdnsUp = false;
 static bool      g_mdnsEcoAdvertised = false;
+static bool      g_mdnsShellyAdvertised = false;
+static char      g_mdnsShellyId[40] = "";
 static IPAddress g_mdnsIp;
 static uint32_t  g_lastPollMs = 0;   // last GET /v1/json — the UI's proof that the STREAM is actually talking
 static uint32_t  g_pollCount = 0;
@@ -265,6 +267,8 @@ static void ecoMdnsStop() {
   MDNS.end();  // shared responder: this withdraws Shelly and EcoTracker services together
   g_mdnsUp = false;
   g_mdnsEcoAdvertised = false;
+  g_mdnsShellyAdvertised = false;
+  g_mdnsShellyId[0] = '\0';
   Serial.println("[mdns] Shelly/EcoTracker services withdrawn");
 }
 static void ecoMdnsStart(IPAddress ip) {
@@ -273,7 +277,7 @@ static void ecoMdnsStart(IPAddress ip) {
   // so changing this shared mDNS host adds no Marstek value and could regress EcoFlow pairing.
   const char *host = ecoHostname();
   if (!MDNS.begin(host)) { Serial.println("[mdns] responder start FAILED"); return; }
-  shellyemu_mdns_add_services();  // _http._tcp and _shelly._tcp, matching Energy2Shelly_ESP
+  if (shellyemu_enabled()) shellyemu_mdns_add_services();  // _http._tcp and _shelly._tcp
   if (g_ecoOn) {
     MDNS.addService("everhome", "tcp", 80);
     mdns_service_instance_name_set("_everhome", "_tcp", ecoHostname());
@@ -285,17 +289,23 @@ static void ecoMdnsStart(IPAddress ip) {
   }
   g_mdnsUp = true;
   g_mdnsEcoAdvertised = g_ecoOn;
+  g_mdnsShellyAdvertised = shellyemu_enabled();
+  strlcpy(g_mdnsShellyId, shellyemu_mdns_hostname(), sizeof(g_mdnsShellyId));
   g_mdnsIp = ip;
   Serial.printf("[mdns] EcoTracker host %s; Shelly service instance %s on %s:80\n",
                 host, shellyemu_mdns_hostname(), ip.toString().c_str());
 }
 
 void eco_service(bool wifiUp) {
-  // Shelly Pro 3EM is always advertised; EcoTracker's everHome record is optional.
+  // Shelly advertisement follows its own switch; EcoTracker's everHome record is optional.
   if (!wifiUp) { ecoMdnsStop(); return; }
   IPAddress ip = WiFi.localIP();
   if (ip == IPAddress((uint32_t)0)) return;
-  if (!g_mdnsUp || ip != g_mdnsIp || g_mdnsEcoAdvertised != g_ecoOn) ecoMdnsStart(ip);
+  const bool shellyOn = shellyemu_enabled();
+  const char *shellyId = shellyemu_mdns_hostname();
+  if (!g_mdnsUp || ip != g_mdnsIp || g_mdnsEcoAdvertised != g_ecoOn ||
+      g_mdnsShellyAdvertised != shellyOn || strcmp(g_mdnsShellyId, shellyId) != 0)
+    ecoMdnsStart(ip);
 }
 
 // ---------------------------------------------------------------------------- POST /api/ecotracker

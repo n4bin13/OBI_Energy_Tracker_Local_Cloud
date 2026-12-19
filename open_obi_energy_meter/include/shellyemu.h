@@ -6,6 +6,8 @@
 
 void shellyemu_init();
 void shellyemu_service();
+bool shellyemu_enabled();
+void shellyemu_handle_cfg();
 void shellyemu_register_http(WebServer *server);
 const char *shellyemu_mdns_hostname();
 void shellyemu_mdns_add_services();
