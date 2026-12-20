@@ -94,6 +94,7 @@ char g_wsFragment[kWsMessageSize + 1] = "";
 size_t g_wsFragmentLength = 0;
 bool g_wsFragmentActive = false;
 uint32_t g_wsHttpRequests = 0;
+uint32_t g_wsFramesReceived = 0;
 uint32_t g_wsRpcRequests = 0;
 uint32_t g_wsNotifications = 0;
 uint32_t g_wsDisconnects = 0;
@@ -1339,7 +1340,7 @@ void serviceWebSocketFrames() {
     return;
   }
   for (size_t i = 0; i < (size_t)payloadLength; ++i) payload[i] ^= mask[i & 3];
-  ++g_wsHttpRequests;
+  ++g_wsFramesReceived;
 
   if (opcode == 0x8) {
     websocketClose(1000);
@@ -1617,10 +1618,10 @@ void shellyemu_init() {
       g_lastBindAttemptMs = now;
       if (g_udp.begin(kRpcPort)) {
         g_udpStarted = true;
-        Serial.printf("[shelly] Pro 3EM-compatible UDP RPC listening on :%u as %s\\n",
+        Serial.printf("[shelly] Pro 3EM-compatible UDP RPC listening on :%u as %s\n",
                       kRpcPort, g_deviceId);
       } else {
-        Serial.printf("[shelly] UDP bind on :%u failed; retrying in 10 s\\n", kRpcPort);
+        Serial.printf("[shelly] UDP bind on :%u failed; retrying in 10 s\n", kRpcPort);
       }
     }
   }
@@ -1629,7 +1630,7 @@ void shellyemu_init() {
     g_rpcTcpServer.begin();
     g_rpcTcpServer.setNoDelay(true);
     g_rpcTcpStarted = true;
-    Serial.printf("[shelly] HTTP/WebSocket RPC listening on TCP :%u\\n", kRpcTcpPort);
+    Serial.printf("[shelly] HTTP/WebSocket RPC listening on TCP :%u\n", kRpcTcpPort);
   }
 }
 
@@ -1854,6 +1855,7 @@ String shellyemu_status_json() {
   j += ",\"tcp_listening\":" + String(g_rpcTcpStarted ? "true" : "false");
   j += ",\"ws_connected\":" + String(g_wsConnected && g_wsClient.connected() ? "true" : "false");
   j += ",\"ws_http_requests\":" + String(g_wsHttpRequests);
+  j += ",\"ws_frames_received\":" + String(g_wsFramesReceived);
   j += ",\"ws_rpc_requests\":" + String(g_wsRpcRequests);
   j += ",\"ws_notifications\":" + String(g_wsNotifications);
   j += ",\"ws_disconnects\":" + String(g_wsDisconnects);
