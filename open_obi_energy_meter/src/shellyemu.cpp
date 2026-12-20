@@ -19,6 +19,7 @@ namespace {
 constexpr uint16_t kRpcPort = 1010;  // fixed for Marstek Jupiter discovery
 constexpr uint32_t kPersistIntervalMs = 3600000UL;
 constexpr uint32_t kPersistDeltaWh = 5000;
+constexpr uint32_t kPushMinIntervalMs = 500;  // coalesce rapid reader updates like Energy2Shelly's NotifyStatus
 constexpr size_t kPacketSize = 768;
 constexpr size_t kResultSize = 1600;
 constexpr size_t kResponseSize = 1900;
@@ -38,6 +39,14 @@ uint32_t g_lastPushSentMs = 0;
 uint32_t g_pushCount = 0;
 uint32_t g_pushFailureCount = 0;
 uint32_t g_pushNoDataCount = 0;
+uint32_t g_pushChangeCount = 0;
+uint32_t g_pushHeartbeatCount = 0;
+char g_lastPushKind[12] = "";
+bool g_pushDataUnavailable = false;
+bool g_havePushSnapshot = false;
+bool g_lastPushedHaveEnergy = false;
+char g_lastPushedEm[768] = "";
+char g_lastPushedEmData[512] = "";
 bool g_prefsLoaded = false;           // energy-counter persistence
 bool g_configLoaded = false;
 bool g_enabled = true;                // preserve the existing always-on default
@@ -1010,6 +1019,13 @@ void shellyemu_handle_cfg() {
   g_pushIntervalS = (uint16_t)pushInterval;
   pushDstText.toCharArray(g_pushDst, sizeof(g_pushDst));
   g_lastPushAttemptMs = 0;
+  g_lastPushSentMs = 0;
+  g_havePushSnapshot = false;
+  g_lastPushedHaveEnergy = false;
+  g_pushDataUnavailable = false;
+  g_lastPushedEm[0] = '\0';
+  g_lastPushedEmData[0] = '\0';
+  g_lastPushKind[0] = '\0';
   g_configLoaded = true;
 
   if (deviceIdChanged) {
@@ -1070,47 +1086,89 @@ void shellyemu_init() {
 
 void servicePush() {
   if (!g_pushEnabled || !g_enabled || WiFi.status() != WL_CONNECTED) return;
-  const uint32_t nowMs = millis();
-  const uint32_t intervalMs = (uint32_t)g_pushIntervalS * 1000UL;
-  if (g_lastPushAttemptMs && nowMs - g_lastPushAttemptMs < intervalMs) return;
-  g_lastPushAttemptMs = nowMs;
 
+  const uint32_t nowMs = millis();
   IPAddress destination;
   if (!validPushAddress(g_pushIp, &destination) || !g_pushPort || !validDeviceId(g_pushDst)) {
-    ++g_pushFailureCount;
-    return;
-  }
-  Reader *reader = activeReader();
-  int32_t power = 0;
-  char em[768];
-  if (!reader || !buildEmStatus(em, sizeof(em), reader, power)) {
-    ++g_pushNoDataCount;
-    return;
-  }
-  const time_t now = time(nullptr);
-  if (now <= 1700000000) {  // NotifyStatus requires a real UTC Unix timestamp.
-    ++g_pushNoDataCount;
+    if (!g_lastPushAttemptMs || nowMs - g_lastPushAttemptMs >= kPushMinIntervalMs) {
+      g_lastPushAttemptMs = nowMs;
+      ++g_pushFailureCount;
+    }
     return;
   }
 
-  char emdata[512] = "{}";
-  const bool haveEnergy = buildEmDataStatus(emdata, sizeof(emdata), reader);
-  char params[1400];
-  // time() only provides whole-second resolution here; do not fabricate millisecond precision
-  // from millis(), which is uptime-relative rather than wall-clock synchronized.
-  const long long timestamp = (long long)now;
-  int paramsWritten;
-  if (haveEnergy) {
-    paramsWritten = snprintf(params, sizeof(params),
-      "{\"ts\":%lld,\"em:0\":%s,\"emdata:0\":%s}", timestamp, em, emdata);
-  } else {
-    paramsWritten = snprintf(params, sizeof(params),
-      "{\"ts\":%lld,\"em:0\":%s}", timestamp, em);
+  Reader *reader = activeReader();
+  int32_t power = 0;
+  char em[768] = "";
+  if (!reader || !buildEmStatus(em, sizeof(em), reader, power)) {
+    // Count one unavailable-data episode, not one drop on every main-loop pass.
+    if (!g_pushDataUnavailable) ++g_pushNoDataCount;
+    g_pushDataUnavailable = true;
+    g_havePushSnapshot = false;  // force a complete initial notification when data returns
+    return;
   }
+
+  const time_t now = time(nullptr);
+  if (now <= 1700000000) {  // NotifyStatus requires a real UTC Unix timestamp.
+    if (!g_pushDataUnavailable) ++g_pushNoDataCount;
+    g_pushDataUnavailable = true;
+    g_havePushSnapshot = false;
+    return;
+  }
+  g_pushDataUnavailable = false;
+
+  char emdata[512] = "";
+  const bool haveEnergy = buildEmDataStatus(emdata, sizeof(emdata), reader);
+  const bool powerChanged = !g_havePushSnapshot || strcmp(em, g_lastPushedEm) != 0;
+  const bool energyChanged = haveEnergy &&
+      (!g_havePushSnapshot || !g_lastPushedHaveEnergy || strcmp(emdata, g_lastPushedEmData) != 0);
+
+  const uint32_t heartbeatMs = (uint32_t)g_pushIntervalS * 1000UL;
+  const bool heartbeatDue = !g_lastPushSentMs || nowMs - g_lastPushSentMs >= heartbeatMs;
+  if (!powerChanged && !energyChanged && !heartbeatDue) return;
+
+  // Match Energy2Shelly's 500 ms NotifyStatus coalescing while keeping UDP/1010
+  // request/response completely independent on its original socket.
+  if (g_lastPushAttemptMs && nowMs - g_lastPushAttemptMs < kPushMinIntervalMs) return;
+  g_lastPushAttemptMs = nowMs;
+
+  // A normal update contains only changed components. The heartbeat reasserts the
+  // complete available state so receivers can recover after a missed datagram.
+  const bool includePower = heartbeatDue || powerChanged;
+  const bool includeEnergy = haveEnergy && (heartbeatDue || energyChanged);
+  char params[1400];
+  // time() only provides whole-second resolution; do not fabricate milliseconds from uptime.
+  const long long timestamp = (long long)now;
+  int paramsWritten = snprintf(params, sizeof(params), "{\"ts\":%lld", timestamp);
   if (paramsWritten <= 0 || (size_t)paramsWritten >= sizeof(params)) {
     ++g_pushFailureCount;
     return;
   }
+  size_t paramsUsed = (size_t)paramsWritten;
+  if (includePower) {
+    paramsWritten = snprintf(params + paramsUsed, sizeof(params) - paramsUsed,
+                             ",\"em:0\":%s", em);
+    if (paramsWritten <= 0 || (size_t)paramsWritten >= sizeof(params) - paramsUsed) {
+      ++g_pushFailureCount;
+      return;
+    }
+    paramsUsed += (size_t)paramsWritten;
+  }
+  if (includeEnergy) {
+    paramsWritten = snprintf(params + paramsUsed, sizeof(params) - paramsUsed,
+                             ",\"emdata:0\":%s", emdata);
+    if (paramsWritten <= 0 || (size_t)paramsWritten >= sizeof(params) - paramsUsed) {
+      ++g_pushFailureCount;
+      return;
+    }
+    paramsUsed += (size_t)paramsWritten;
+  }
+  if (paramsUsed + 2 >= sizeof(params)) {
+    ++g_pushFailureCount;
+    return;
+  }
+  params[paramsUsed++] = '}';
+  params[paramsUsed] = '\0';
 
   char packet[kResponseSize];
   const int packetLength = snprintf(packet, sizeof(packet),
@@ -1130,6 +1188,21 @@ void servicePush() {
   if (sent) {
     ++g_pushCount;
     g_lastPushSentMs = nowMs;
+    if (heartbeatDue) {
+      ++g_pushHeartbeatCount;
+      strlcpy(g_lastPushKind, "heartbeat", sizeof(g_lastPushKind));
+    } else {
+      ++g_pushChangeCount;
+      strlcpy(g_lastPushKind, "change", sizeof(g_lastPushKind));
+    }
+    strlcpy(g_lastPushedEm, em, sizeof(g_lastPushedEm));
+    if (haveEnergy) strlcpy(g_lastPushedEmData, emdata, sizeof(g_lastPushedEmData));
+    else g_lastPushedEmData[0] = '\0';
+    g_lastPushedHaveEnergy = haveEnergy;
+    g_havePushSnapshot = true;
+    Serial.printf("[shelly] NotifyStatus %s -> %s:%u (power=%s energy=%s)\n",
+                  g_lastPushKind, g_pushIp, (unsigned)g_pushPort,
+                  includePower ? "yes" : "no", includeEnergy ? "yes" : "no");
   } else {
     ++g_pushFailureCount;
     g_pushUdp.stop();
@@ -1236,6 +1309,9 @@ String shellyemu_status_json() {
   j += ",\"push_interval_s\":" + String(g_pushIntervalS);
   j += ",\"push_dst\":" + jsonQuote(g_pushDst);
   j += ",\"push_sent\":" + String(g_pushCount);
+  j += ",\"push_change_sent\":" + String(g_pushChangeCount);
+  j += ",\"push_heartbeats\":" + String(g_pushHeartbeatCount);
+  j += ",\"last_push_kind\":" + (g_lastPushKind[0] ? jsonQuote(String(g_lastPushKind)) : String("null"));
   j += ",\"push_failures\":" + String(g_pushFailureCount);
   j += ",\"push_no_data_drops\":" + String(g_pushNoDataCount);
   j += ",\"last_push_age_s\":" + String(g_lastPushSentMs ? (long)((millis() - g_lastPushSentMs) / 1000UL) : -1);
