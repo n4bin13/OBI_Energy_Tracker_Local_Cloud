@@ -14,9 +14,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <strings.h>
+#include <esp_heap_caps.h>
+#include <mbedtls/base64.h>
+#include <mbedtls/sha1.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 
 namespace {
 constexpr uint16_t kRpcPort = 1010;  // fixed for Marstek Jupiter discovery
+constexpr uint16_t kRpcTcpPort = 81; // Shelly HTTP + WebSocket RPC sidecar; dashboard remains on :80
+constexpr uint32_t kWsHeartbeatIntervalMs = 5000UL;
+constexpr size_t kWsMessageSize = 1024;
 constexpr uint32_t kPersistIntervalMs = 3600000UL;
 constexpr uint32_t kPersistDeltaWh = 5000;
 constexpr uint32_t kPushMinIntervalMs = 500;  // coalesce rapid reader updates like Energy2Shelly's NotifyStatus
@@ -72,6 +81,30 @@ uint32_t g_sendFailureCount = 0;
 uint32_t g_lastRequestMs = 0;
 char g_lastMethod[64] = "";
 WebServer *g_httpServer = nullptr;
+
+// Shelly Gen2+ RPC uses one HTTP/WebSocket TCP endpoint. The dashboard owns port 80,
+// so the Shelly RPC sidecar uses port 81 and both Shelly mDNS services advertise that
+// same port. The legacy dashboard HTTP RPC routes on port 80 remain available.
+WiFiServer g_rpcTcpServer(kRpcTcpPort);
+bool g_rpcTcpStarted = false;
+WiFiClient g_wsClient;
+bool g_wsConnected = false;
+char g_wsClientSource[64] = "";
+char g_wsFragment[kWsMessageSize + 1] = "";
+size_t g_wsFragmentLength = 0;
+bool g_wsFragmentActive = false;
+uint32_t g_wsHttpRequests = 0;
+uint32_t g_wsRpcRequests = 0;
+uint32_t g_wsNotifications = 0;
+uint32_t g_wsDisconnects = 0;
+uint32_t g_wsProtocolErrors = 0;
+uint32_t g_wsLastNotifyMs = 0;
+uint32_t g_wsMinIntervalMs = 500;
+bool g_wsHaveSnapshot = false;
+bool g_wsDataUnavailable = false;
+char g_wsLastEm[768] = "";
+char g_wsLastEmData[512] = "";
+char g_wsLastNotifyKind[12] = "";
 
 char g_deviceId[40] = "";
 char g_macUpper[13] = "";
@@ -929,6 +962,511 @@ void handleHttpRpc() {
   }
   g_httpServer->send(ok ? 200 : 404, "application/json", response);
 }
+
+bool buildRpcErrorEnvelope(char *out, size_t outSize, long id, const char *source,
+                           int code, const char *message) {
+  if (!out || outSize == 0) return false;
+  initIdentity();
+  int written;
+  if (source && source[0]) {
+    written = snprintf(out, outSize,
+      "{\"id\":%ld,\"src\":\"%s\",\"dst\":\"%s\",\"error\":{\"code\":%d,\"message\":\"%s\"}}",
+      id, g_deviceId, source, code, message ? message : "RPC error");
+  } else {
+    written = snprintf(out, outSize,
+      "{\"id\":%ld,\"src\":\"%s\",\"error\":{\"code\":%d,\"message\":\"%s\"}}",
+      id, g_deviceId, code, message ? message : "RPC error");
+  }
+  return written > 0 && (size_t)written < outSize;
+}
+
+bool readTcpLine(WiFiClient &client, char *out, size_t outSize, uint32_t timeoutMs) {
+  if (!out || outSize < 2) return false;
+  size_t used = 0;
+  const uint32_t started = millis();
+  while ((uint32_t)(millis() - started) < timeoutMs) {
+    while (client.available()) {
+      const int value = client.read();
+      if (value < 0) break;
+      if (value == '\r') continue;
+      if (value == '\n') {
+        out[used] = '\0';
+        return true;
+      }
+      if (used + 1 >= outSize) return false;
+      out[used++] = (char)value;
+    }
+    if (!client.connected()) break;
+    delay(1);
+  }
+  out[used] = '\0';
+  return used > 0;
+}
+
+bool readTcpExact(WiFiClient &client, uint8_t *out, size_t length) {
+  if (length == 0) return true;
+  return client.readBytes(out, length) == length;
+}
+
+bool startsWithNoCase(const char *value, const char *prefix) {
+  return value && prefix && strncasecmp(value, prefix, strlen(prefix)) == 0;
+}
+
+void writeRpcHttpResponse(WiFiClient &client, int status, const char *body) {
+  const char *reason = status == 200 ? "OK" :
+                       status == 400 ? "Bad Request" :
+                       status == 404 ? "Not Found" :
+                       status == 426 ? "Upgrade Required" :
+                       status == 503 ? "Service Unavailable" : "Internal Server Error";
+  const size_t bodyLength = body ? strlen(body) : 0;
+  client.printf("HTTP/1.1 %d %s\r\n"
+                "Content-Type: application/json\r\n"
+                "Content-Length: %u\r\n"
+                "Cache-Control: no-store\r\n"
+                "Connection: close\r\n\r\n",
+                status, reason, (unsigned)bodyLength);
+  if (bodyLength) client.write((const uint8_t *)body, bodyLength);
+  client.flush();
+}
+
+bool websocketSendFrame(uint8_t opcode, const uint8_t *payload, size_t length) {
+  if (!g_wsClient.connected() || length > 65535) return false;
+  uint8_t header[4];
+  size_t headerLength = 2;
+  header[0] = (uint8_t)(0x80 | (opcode & 0x0F));
+  if (length < 126) {
+    header[1] = (uint8_t)length;
+  } else {
+    header[1] = 126;
+    header[2] = (uint8_t)((length >> 8) & 0xFF);
+    header[3] = (uint8_t)(length & 0xFF);
+    headerLength = 4;
+  }
+  if (g_wsClient.write(header, headerLength) != headerLength) return false;
+  if (length && g_wsClient.write(payload, length) != length) return false;
+  return true;
+}
+
+bool websocketSendText(const char *text) {
+  return text && websocketSendFrame(0x1, (const uint8_t *)text, strlen(text));
+}
+
+void websocketReset(bool countDisconnect) {
+  if (g_wsClient) g_wsClient.stop();
+  g_wsConnected = false;
+  g_wsClientSource[0] = '\0';
+  g_wsFragmentLength = 0;
+  g_wsFragmentActive = false;
+  g_wsHaveSnapshot = false;
+  g_wsDataUnavailable = false;
+  g_wsLastNotifyMs = 0;
+  g_wsLastEm[0] = '\0';
+  g_wsLastEmData[0] = '\0';
+  if (countDisconnect) ++g_wsDisconnects;
+}
+
+void websocketClose(uint16_t code) {
+  uint8_t payload[2] = {(uint8_t)(code >> 8), (uint8_t)(code & 0xFF)};
+  (void)websocketSendFrame(0x8, payload, sizeof(payload));
+  websocketReset(true);
+}
+
+bool websocketHandshake(WiFiClient &client, const char *key) {
+  if (!key || !key[0] || strlen(key) > 80) return false;
+  static const char kGuid[] = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+  char source[128];
+  const int sourceLength = snprintf(source, sizeof(source), "%s%s", key, kGuid);
+  if (sourceLength <= 0 || (size_t)sourceLength >= sizeof(source)) return false;
+  unsigned char digest[20];
+  if (mbedtls_sha1_ret((const unsigned char *)source, (size_t)sourceLength, digest) != 0) return false;
+  unsigned char encoded[48];
+  size_t encodedLength = 0;
+  if (mbedtls_base64_encode(encoded, sizeof(encoded) - 1, &encodedLength,
+                            digest, sizeof(digest)) != 0 || encodedLength >= sizeof(encoded)) return false;
+  encoded[encodedLength] = '\0';
+  client.printf("HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                "Sec-WebSocket-Accept: %s\r\n"
+                "Server: OpenOBI-ShellyRPC\r\n\r\n",
+                (const char *)encoded);
+  client.flush();
+  return client.connected();
+}
+
+void handleRpcTcpHttp(WiFiClient &client) {
+  client.setTimeout(250);
+  char requestLine[256] = "";
+  if (!readTcpLine(client, requestLine, sizeof(requestLine), 700)) {
+    writeRpcHttpResponse(client, 400, "{\"error\":{\"code\":-32600,\"message\":\"Invalid request\"}}");
+    client.stop();
+    return;
+  }
+  char httpMethod[8] = "";
+  char path[160] = "";
+  char httpVersion[16] = "";
+  if (sscanf(requestLine, "%7s %159s %15s", httpMethod, path, httpVersion) != 3) {
+    writeRpcHttpResponse(client, 400, "{\"error\":{\"code\":-32600,\"message\":\"Invalid request\"}}");
+    client.stop();
+    return;
+  }
+  bool isUpgrade = false;
+  char websocketKey[96] = "";
+  size_t contentLength = 0;
+  char headerLine[256] = "";
+  bool headersComplete = false;
+  const uint32_t headerStarted = millis();
+  while ((uint32_t)(millis() - headerStarted) < 1200UL) {
+    if (!readTcpLine(client, headerLine, sizeof(headerLine), 250)) break;
+    if (!headerLine[0]) { headersComplete = true; break; }
+    if (startsWithNoCase(headerLine, "Upgrade:")) {
+      const char *value = strchr(headerLine, ':');
+      if (value) {
+        while (*++value == ' ' || *value == '\t') {}
+        isUpgrade = startsWithNoCase(value, "websocket");
+      }
+    } else if (startsWithNoCase(headerLine, "Sec-WebSocket-Key:")) {
+      const char *value = strchr(headerLine, ':');
+      if (value) {
+        while (*++value == ' ' || *value == '\t') {}
+        strlcpy(websocketKey, value, sizeof(websocketKey));
+      }
+    } else if (startsWithNoCase(headerLine, "Content-Length:")) {
+      const char *value = strchr(headerLine, ':');
+      if (value) {
+        char *end = nullptr;
+        const unsigned long parsed = strtoul(value + 1, &end, 10);
+        if (end != value + 1 && parsed <= kPacketSize - 1) contentLength = (size_t)parsed;
+        else if (parsed > kPacketSize - 1) contentLength = kPacketSize;
+      }
+    }
+  }
+  if (!headersComplete) {
+    writeRpcHttpResponse(client, 400, "{\"error\":{\"code\":-32600,\"message\":\"Incomplete HTTP headers\"}}");
+    client.stop();
+    return;
+  }
+  char *query = strchr(path, '?');
+  if (query) *query = '\0';
+
+  if (!strcmp(httpMethod, "GET") && !strcmp(path, "/rpc") && isUpgrade) {
+    if (!websocketHandshake(client, websocketKey)) {
+      client.stop();
+      ++g_wsProtocolErrors;
+      return;
+    }
+    websocketReset(false);
+    g_wsClient = client;
+    g_wsClient.setNoDelay(true);
+    g_wsClient.setTimeout(150);
+    g_wsConnected = true;
+    ++g_wsHttpRequests;
+    Serial.printf("[shelly] WebSocket RPC connected on :%u\n", kRpcTcpPort);
+    return; // the socket remains open; shellyemu_service() owns subsequent frames
+  }
+
+  if (!shellyemu_enabled()) {
+    writeRpcHttpResponse(client, 503, "{\"error\":{\"code\":-32000,\"message\":\"Shelly emulator disabled\"}}");
+    client.stop();
+    return;
+  }
+
+  char response[kResponseSize] = "";
+  int status = 200;
+  if (!strcmp(httpMethod, "GET") && !strncmp(path, "/rpc/", 5)) {
+    char method[64] = "";
+    if (strlen(path + 5) >= sizeof(method)) {
+      status = 400;
+      strlcpy(response, "{\"error\":{\"code\":-32600,\"message\":\"Invalid method\"}}", sizeof(response));
+    } else {
+      strlcpy(method, path + 5, sizeof(method));
+      if (!validMethodName(method)) {
+        status = 400;
+        strlcpy(response, "{\"error\":{\"code\":-32600,\"message\":\"Invalid method\"}}", sizeof(response));
+      } else {
+        char result[kResultSize] = "";
+        if (buildRpcResult(method, result, sizeof(result))) strlcpy(response, result, sizeof(response));
+        else if (isKnownMethodWithoutLiveData(method)) {
+          status = 503;
+          strlcpy(response, "{\"error\":{\"code\":-32000,\"message\":\"No fresh OBI reader measurement\"}}", sizeof(response));
+        } else {
+          status = 404;
+          strlcpy(response, "{\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}", sizeof(response));
+        }
+      }
+    }
+  } else if (!strcmp(httpMethod, "POST") && !strcmp(path, "/rpc")) {
+    if (contentLength == 0 || contentLength >= kPacketSize) {
+      status = 400;
+      strlcpy(response, "{\"error\":{\"code\":-32600,\"message\":\"Invalid request body\"}}", sizeof(response));
+    } else {
+      char body[kPacketSize] = "";
+      if (!readTcpExact(client, (uint8_t *)body, contentLength)) {
+        status = 400;
+        strlcpy(response, "{\"error\":{\"code\":-32600,\"message\":\"Incomplete request body\"}}", sizeof(response));
+      } else {
+        body[contentLength] = '\0';
+        char method[64] = "";
+        char requestSource[64] = "";
+        char safeSource[64] = "";
+        const bool validRequest = readJsonString(body, "method", method, sizeof(method)) && validMethodName(method);
+        if (!validRequest) {
+          status = 400;
+          strlcpy(response, "{\"error\":{\"code\":-32600,\"message\":\"Invalid request\"}}", sizeof(response));
+        } else {
+          if (readJsonString(body, "src", requestSource, sizeof(requestSource)))
+            copySafeRpcSource(requestSource, safeSource, sizeof(safeSource));
+          const long id = readJsonLong(body, "id", 0);
+          char result[kResultSize] = "";
+          if (buildRpcResult(method, result, sizeof(result))) {
+            if (!buildRpcEnvelope(response, sizeof(response), id, safeSource, result)) {
+              status = 500;
+              strlcpy(response, "{\"error\":{\"code\":-32603,\"message\":\"Response too large\"}}", sizeof(response));
+            }
+          } else if (isKnownMethodWithoutLiveData(method)) {
+            status = 200;
+            buildRpcErrorEnvelope(response, sizeof(response), id, safeSource, -32000,
+                                  "No fresh OBI reader measurement");
+          } else {
+            status = 200;
+            buildRpcEnvelope(response, sizeof(response), id, safeSource, nullptr, method);
+          }
+        }
+      }
+    }
+  } else if (!strcmp(httpMethod, "GET") && !strcmp(path, "/rpc")) {
+    status = 426;
+    strlcpy(response, "{\"error\":{\"code\":-32600,\"message\":\"WebSocket upgrade required\"}}", sizeof(response));
+  } else {
+    status = 404;
+    strlcpy(response, "{\"error\":{\"code\":-32601,\"message\":\"Not found\"}}", sizeof(response));
+  }
+  writeRpcHttpResponse(client, status, response);
+  client.stop();
+  ++g_wsHttpRequests;
+}
+
+void handleWebSocketRpcMessage(char *json) {
+  char method[64] = "";
+  char requestSource[64] = "";
+  char safeSource[64] = "";
+  const long id = readJsonLong(json, "id", 0);
+  if (!readJsonString(json, "method", method, sizeof(method)) || !validMethodName(method)) {
+    char error[kResponseSize] = "";
+    buildRpcErrorEnvelope(error, sizeof(error), id, nullptr, -32600, "Invalid RPC request");
+    if (!websocketSendText(error)) websocketReset(true);
+    ++g_wsProtocolErrors;
+    return;
+  }
+  if (readJsonString(json, "src", requestSource, sizeof(requestSource))) {
+    copySafeRpcSource(requestSource, safeSource, sizeof(safeSource));
+    if (safeSource[0]) strlcpy(g_wsClientSource, safeSource, sizeof(g_wsClientSource));
+  }
+  ++g_wsRpcRequests;
+  strlcpy(g_lastMethod, method, sizeof(g_lastMethod));
+  g_lastRequestMs = millis();
+
+  char result[kResultSize] = "";
+  char response[kResponseSize] = "";
+  if (buildRpcResult(method, result, sizeof(result))) {
+    if (!buildRpcEnvelope(response, sizeof(response), id, safeSource, result)) {
+      buildRpcErrorEnvelope(response, sizeof(response), id, safeSource, -32603, "Response too large");
+    }
+  } else if (isKnownMethodWithoutLiveData(method)) {
+    buildRpcErrorEnvelope(response, sizeof(response), id, safeSource, -32000,
+                          "No fresh OBI reader measurement");
+  } else {
+    buildRpcEnvelope(response, sizeof(response), id, safeSource, nullptr, method);
+  }
+  if (!websocketSendText(response)) {
+    websocketReset(true);
+    return;
+  }
+}
+
+void serviceWebSocketFrames() {
+  if (!g_wsConnected) return;
+  if (!g_wsClient.connected()) {
+    websocketReset(true);
+    return;
+  }
+  if (g_wsClient.available() < 2) return;
+
+  uint8_t header[2];
+  if (!readTcpExact(g_wsClient, header, sizeof(header))) {
+    websocketClose(1002);
+    ++g_wsProtocolErrors;
+    return;
+  }
+  const bool fin = (header[0] & 0x80) != 0;
+  const uint8_t opcode = (uint8_t)(header[0] & 0x0F);
+  const bool masked = (header[1] & 0x80) != 0;
+  uint64_t payloadLength = (uint64_t)(header[1] & 0x7F);
+  if ((header[0] & 0x70) != 0 || !masked) {
+    websocketClose(1002);
+    ++g_wsProtocolErrors;
+    return;
+  }
+  if (payloadLength == 126) {
+    uint8_t extended[2];
+    if (!readTcpExact(g_wsClient, extended, sizeof(extended))) {
+      websocketClose(1002);
+      ++g_wsProtocolErrors;
+      return;
+    }
+    payloadLength = ((uint64_t)extended[0] << 8) | extended[1];
+  } else if (payloadLength == 127) {
+    websocketClose(1009);
+    ++g_wsProtocolErrors;
+    return;
+  }
+  const bool controlFrame = opcode >= 0x8;
+  if (payloadLength > kWsMessageSize || (controlFrame && (!fin || payloadLength > 125))) {
+    websocketClose(1009);
+    ++g_wsProtocolErrors;
+    return;
+  }
+  uint8_t mask[4];
+  if (!readTcpExact(g_wsClient, mask, sizeof(mask))) {
+    websocketClose(1002);
+    ++g_wsProtocolErrors;
+    return;
+  }
+  uint8_t payload[kWsMessageSize];
+  if (payloadLength && !readTcpExact(g_wsClient, payload, (size_t)payloadLength)) {
+    websocketClose(1002);
+    ++g_wsProtocolErrors;
+    return;
+  }
+  for (size_t i = 0; i < (size_t)payloadLength; ++i) payload[i] ^= mask[i & 3];
+  ++g_wsHttpRequests;
+
+  if (opcode == 0x8) {
+    websocketClose(1000);
+  } else if (opcode == 0x9) {
+    if (!websocketSendFrame(0xA, payload, (size_t)payloadLength)) websocketReset(true);
+  } else if (opcode == 0xA) {
+    // Pong received; the TCP connection remains active.
+  } else if (opcode == 0x1) {
+    if (g_wsFragmentActive) {
+      websocketClose(1002);
+      ++g_wsProtocolErrors;
+    } else if (fin) {
+      char message[kWsMessageSize + 1];
+      memcpy(message, payload, (size_t)payloadLength);
+      message[payloadLength] = '\0';
+      handleWebSocketRpcMessage(message);
+    } else {
+      memcpy(g_wsFragment, payload, (size_t)payloadLength);
+      g_wsFragmentLength = (size_t)payloadLength;
+      g_wsFragment[g_wsFragmentLength] = '\0';
+      g_wsFragmentActive = true;
+    }
+  } else if (opcode == 0x0 && g_wsFragmentActive) {
+    if (g_wsFragmentLength + (size_t)payloadLength > kWsMessageSize) {
+      websocketClose(1009);
+      ++g_wsProtocolErrors;
+    } else {
+      memcpy(g_wsFragment + g_wsFragmentLength, payload, (size_t)payloadLength);
+      g_wsFragmentLength += (size_t)payloadLength;
+      g_wsFragment[g_wsFragmentLength] = '\0';
+      if (fin) {
+        handleWebSocketRpcMessage(g_wsFragment);
+        g_wsFragmentLength = 0;
+        g_wsFragmentActive = false;
+      }
+    }
+  } else {
+    websocketClose(1003);
+    ++g_wsProtocolErrors;
+  }
+}
+
+void serviceWebSocketNotify() {
+  if (!g_wsConnected || !g_wsClient.connected() || !g_wsClientSource[0]) return;
+
+  Reader *reader = activeReader();
+  int32_t power = 0;
+  char em[768] = "";
+  if (!reader || !buildEmStatus(em, sizeof(em), reader, power)) {
+    if (!g_wsDataUnavailable) g_wsDataUnavailable = true;
+    g_wsHaveSnapshot = false;
+    return;
+  }
+  const time_t now = time(nullptr);
+  if (now <= 1700000000) {
+    g_wsDataUnavailable = true;
+    g_wsHaveSnapshot = false;
+    return;
+  }
+  g_wsDataUnavailable = false;
+
+  char emdata[512] = "";
+  const bool haveEnergy = buildEmDataStatus(emdata, sizeof(emdata), reader);
+  const bool powerChanged = !g_wsHaveSnapshot || strcmp(em, g_wsLastEm) != 0;
+  const bool energyChanged = haveEnergy &&
+      (!g_wsHaveSnapshot || strcmp(emdata, g_wsLastEmData) != 0);
+  const uint32_t nowMs = millis();
+  const bool heartbeatDue = !g_wsLastNotifyMs ||
+      (uint32_t)(nowMs - g_wsLastNotifyMs) >= kWsHeartbeatIntervalMs;
+  if (!powerChanged && !energyChanged && !heartbeatDue) return;
+  if (g_wsLastNotifyMs && (uint32_t)(nowMs - g_wsLastNotifyMs) < kPushMinIntervalMs) return;
+
+  char params[1400];
+  int written = snprintf(params, sizeof(params), "{\"ts\":%lld", (long long)now);
+  if (written <= 0 || (size_t)written >= sizeof(params)) return;
+  size_t used = (size_t)written;
+  if (heartbeatDue || powerChanged) {
+    written = snprintf(params + used, sizeof(params) - used, ",\"em:0\":%s", em);
+    if (written <= 0 || (size_t)written >= sizeof(params) - used) return;
+    used += (size_t)written;
+  }
+  if (haveEnergy && (heartbeatDue || energyChanged)) {
+    written = snprintf(params + used, sizeof(params) - used, ",\"emdata:0\":%s", emdata);
+    if (written <= 0 || (size_t)written >= sizeof(params) - used) return;
+    used += (size_t)written;
+  }
+  if (used + 2 >= sizeof(params)) return;
+  params[used++] = '}';
+  params[used] = '\0';
+
+  char packet[kResponseSize];
+  const int packetLength = snprintf(packet, sizeof(packet),
+      "{\"src\":\"%s\",\"method\":\"NotifyStatus\",\"params\":%s}", g_deviceId, params);
+  if (packetLength <= 0 || (size_t)packetLength >= sizeof(packet)) return;
+  if (!websocketSendText(packet)) {
+    websocketReset(true);
+    return;
+  }
+  ++g_wsNotifications;
+  g_wsLastNotifyMs = nowMs;
+  strlcpy(g_wsLastNotifyKind, heartbeatDue ? "heartbeat" : "change", sizeof(g_wsLastNotifyKind));
+  strlcpy(g_wsLastEm, em, sizeof(g_wsLastEm));
+  if (haveEnergy) strlcpy(g_wsLastEmData, emdata, sizeof(g_wsLastEmData));
+  else g_wsLastEmData[0] = '\0';
+  g_wsHaveSnapshot = true;
+}
+
+void serviceRpcTcp() {
+  if (!g_rpcTcpStarted) return;
+  if (g_wsConnected) {
+    serviceWebSocketFrames();
+    if (g_wsConnected) serviceWebSocketNotify();
+    // A single persistent WebSocket is intentionally supported on the C3. Reject additional
+    // sockets cleanly instead of allocating unbounded client state or starving the gateway.
+    WiFiClient extra = g_rpcTcpServer.available();
+    if (extra) {
+      writeRpcHttpResponse(extra, 503,
+        "{\"error\":{\"code\":-32000,\"message\":\"Shelly RPC connection limit reached\"}}");
+      extra.stop();
+    }
+    return;
+  }
+  WiFiClient incoming = g_rpcTcpServer.available();
+  if (!incoming) return;
+  handleRpcTcpHttp(incoming);
+}
+
 } // namespace
 
 void shellyemu_handle_cfg() {
@@ -1068,19 +1606,30 @@ void shellyemu_handle_cfg() {
 
 void shellyemu_init() {
   loadConfig();
-  if (!g_enabled || WiFi.status() != WL_CONNECTED || g_udpStarted) return;
-  const uint32_t now = millis();
-  if (g_lastBindAttemptMs && now - g_lastBindAttemptMs < 10000UL) return;
-  g_lastBindAttemptMs = now;
+  if (!g_enabled || WiFi.status() != WL_CONNECTED) return;
 
   initIdentity();
   loadCounterState();
-  if (g_udp.begin(kRpcPort)) {
-    g_udpStarted = true;
-    Serial.printf("[shelly] Pro 3EM-compatible UDP RPC listening on :%u as %s\n",
-                  kRpcPort, g_deviceId);
-  } else {
-    Serial.printf("[shelly] UDP bind on :%u failed; retrying in 10 s\n", kRpcPort);
+
+  if (!g_udpStarted) {
+    const uint32_t now = millis();
+    if (!g_lastBindAttemptMs || (uint32_t)(now - g_lastBindAttemptMs) >= 10000UL) {
+      g_lastBindAttemptMs = now;
+      if (g_udp.begin(kRpcPort)) {
+        g_udpStarted = true;
+        Serial.printf("[shelly] Pro 3EM-compatible UDP RPC listening on :%u as %s\\n",
+                      kRpcPort, g_deviceId);
+      } else {
+        Serial.printf("[shelly] UDP bind on :%u failed; retrying in 10 s\\n", kRpcPort);
+      }
+    }
+  }
+
+  if (!g_rpcTcpStarted) {
+    g_rpcTcpServer.begin();
+    g_rpcTcpServer.setNoDelay(true);
+    g_rpcTcpStarted = true;
+    Serial.printf("[shelly] HTTP/WebSocket RPC listening on TCP :%u\\n", kRpcTcpPort);
   }
 }
 
@@ -1217,11 +1766,17 @@ void shellyemu_service() {
       g_udpStarted = false;
       Serial.println("[shelly] UDP listener stopped (WiFi disconnected or emulator disabled)");
     }
+    if (g_rpcTcpStarted) {
+      websocketReset(false);
+      g_rpcTcpServer.end();
+      g_rpcTcpStarted = false;
+      Serial.println("[shelly] TCP RPC listener stopped (WiFi disconnected or emulator disabled)");
+    }
     return;
   }
-  if (!g_udpStarted) shellyemu_init();
+  if (!g_udpStarted || !g_rpcTcpStarted) shellyemu_init();
 
-  // Service Marstek's request/response socket first; push uses its own UDP socket.
+  // Service Marstek's request/response socket first; it remains fixed on UDP/1010.
   if (g_udpStarted) {
     for (uint8_t i = 0; i < 4; ++i) {
       const int packetSize = g_udp.parsePacket();
@@ -1229,6 +1784,8 @@ void shellyemu_service() {
       handleUdpPacket(packetSize);
     }
   }
+  // HTTP/WebSocket Shelly RPC has an isolated TCP listener; all work stays on the existing web task.
+  serviceRpcTcp();
   servicePush();
 }
 
@@ -1270,13 +1827,13 @@ void shellyemu_mdns_add_services() {
   if (!shellyemu_enabled()) return;
   initIdentity();
   // Same service types and TXT keys as Energy2Shelly_ESP's Pro 3EM advertisement.
-  MDNS.addService("http", "tcp", 80);
+  MDNS.addService("http", "tcp", kRpcTcpPort);
   mdns_service_instance_name_set("_http", "_tcp", g_deviceId);
   MDNS.addServiceTxt("http", "tcp", "arch", "esp8266");
   MDNS.addServiceTxt("http", "tcp", "gen", "2");
   MDNS.addServiceTxt("http", "tcp", "fw_id", kShellyFwId);
   MDNS.addServiceTxt("http", "tcp", "id", (const char *)g_deviceId);
-  MDNS.addService("shelly", "tcp", 80);
+  MDNS.addService("shelly", "tcp", kRpcTcpPort);
   mdns_service_instance_name_set("_shelly", "_tcp", g_deviceId);
   MDNS.addServiceTxt("shelly", "tcp", "arch", "esp8266");
   MDNS.addServiceTxt("shelly", "tcp", "gen", "2");
@@ -1292,7 +1849,21 @@ String shellyemu_status_json() {
                                      : String("triphase_balanced_total");
   String j = String("{\"enabled\":") + (g_enabled ? "true" : "false");
   j += ",\"listening\":" + String(g_udpStarted ? "true" : "false");
-  j += ",\"port\":" + String(kRpcPort);
+  j += ",\"port\":" + String(kRpcPort); // compatibility: Marstek UDP listener
+  j += ",\"rpc_tcp_port\":" + String(kRpcTcpPort);
+  j += ",\"tcp_listening\":" + String(g_rpcTcpStarted ? "true" : "false");
+  j += ",\"ws_connected\":" + String(g_wsConnected && g_wsClient.connected() ? "true" : "false");
+  j += ",\"ws_http_requests\":" + String(g_wsHttpRequests);
+  j += ",\"ws_rpc_requests\":" + String(g_wsRpcRequests);
+  j += ",\"ws_notifications\":" + String(g_wsNotifications);
+  j += ",\"ws_disconnects\":" + String(g_wsDisconnects);
+  j += ",\"ws_protocol_errors\":" + String(g_wsProtocolErrors);
+  j += ",\"ws_last_notify_kind\":" + (g_wsLastNotifyKind[0] ? jsonQuote(String(g_wsLastNotifyKind)) : String("null"));
+  j += ",\"free_heap\":" + String(ESP.getFreeHeap());
+  j += ",\"min_free_heap\":" + String(ESP.getMinFreeHeap());
+  j += ",\"largest_free_block\":" + String(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+  j += ",\"wifi_rssi\":" + String(WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0);
+  j += ",\"web_stack_high_water\":" + String((unsigned long)uxTaskGetStackHighWaterMark(nullptr));
   j += ",\"profile\":" + jsonQuote(profile);
   j += ",\"configured_reader\":" + jsonQuote(automatic ? "000000" : readerHandleHex(g_readerHandle).c_str());
   j += ",\"src\":" + String(g_powerSource);
