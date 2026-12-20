@@ -1174,7 +1174,14 @@ void handleRpcTcpHttp(WiFiClient &client) {
 
   char response[kResponseSize] = "";
   int status = 200;
-  if (!strcmp(httpMethod, "GET") && !strncmp(path, "/rpc/", 5)) {
+  // Home Assistant first probes GET /shelly on the discovered mDNS port before opening /rpc.
+  // Return the same Gen2 device metadata as Shelly.GetDeviceInfo, without an RPC envelope.
+  if (!strcmp(httpMethod, "GET") && !strcmp(path, "/shelly")) {
+    if (!buildDeviceInfo(response, sizeof(response))) {
+      status = 500;
+      strlcpy(response, "{\"error\":{\"code\":-32603,\"message\":\"Device info unavailable\"}}", sizeof(response));
+    }
+  } else if (!strcmp(httpMethod, "GET") && !strncmp(path, "/rpc/", 5)) {
     char method[64] = "";
     if (strlen(path + 5) >= sizeof(method)) {
       status = 400;
