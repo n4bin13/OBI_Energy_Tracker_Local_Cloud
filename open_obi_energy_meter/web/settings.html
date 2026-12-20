@@ -389,8 +389,8 @@ $('lshpushon').textContent=t('Unaufgeforderte Shelly-UDP-Updates aktivieren','En
 $('lshpuship').textContent=t('Empfänger IPv4-Adresse','Receiver IPv4 address');
 $('lshpushport').textContent=t('Empfänger-Port','Receiver port');
 $('lshpushdst').textContent=t('RPC-Zielkennung (dst)','RPC destination ID (dst)');
-$('lshpushsec').textContent=t('Push-Intervall (Sekunden)','Push interval (seconds)');
-$('shpushnote').textContent=t('Sendet Shelly-NotifyStatus-Pakete an einen eigenen UDP-Listener. Standardmäßig aus. Der Marstek-Polling-Port 1010 bleibt unverändert. Home Assistant benötigt dafür einen UDP-Listener, z. B. über Node-RED oder eine eigene Integration; die native Shelly-Integration lauscht nicht automatisch auf diese Pakete.','Sends Shelly NotifyStatus packets to a separate UDP listener. Off by default. Marstek polling on port 1010 is unchanged. Home Assistant needs a UDP listener such as Node-RED or a custom integration; the native Shelly integration does not automatically listen for these packets.');
+$('lshpushsec').textContent=t('Heartbeat / Maximalintervall (Sekunden)','Heartbeat / maximum interval (seconds)');
+$('shpushnote').textContent=t('Sendet bei Messwertänderungen (höchstens alle 500 ms). Das eingestellte Intervall ist der Heartbeat, der den vollständigen verfügbaren Messzustand erneut überträgt. Empfänger benötigt einen eigenen UDP-Listener, z. B. Node-RED oder eine eigene Integration; die native Shelly-Integration lauscht nicht automatisch auf diesen Push. Der Marstek-Polling-Port 1010 bleibt unverändert.','Sends when measurements change (at most every 500 ms). The configured interval is the heartbeat that reasserts the complete available measurement state. The receiver needs its own UDP listener, such as Node-RED or a custom integration; the native Shelly integration does not automatically listen for this push. Marstek polling on port 1010 is unchanged.');
 $('bsh').textContent=t('Speichern','Save');
 $('hble').textContent=t('BTHome (verschlüsselte BLE-Leistungsausgabe)','BTHome (encrypted BLE power output)');
 $('lbleon').textContent=t('Aktiviert — Leistung verschlüsselt per Bluetooth senden','Enabled — broadcast power over Bluetooth, encrypted');
@@ -500,10 +500,7 @@ async function load(){try{
       (sh.reader_id?' · Reader <code>'+esc(sh.reader_id)+'</code> · '+sh.power_w+' W':' · '+t('kein aktueller Readerwert','no current reader value'));
     $('shidline').innerHTML=t('Geräte-ID','Device ID')+': <code>'+esc(sh.device_id||'')+'</code> · '+t('RPC-Port','RPC port')+' <code>1010</code>';
     $('lshpushsec').textContent=t('Heartbeat / Maximalintervall (Sekunden)','Heartbeat / maximum interval (seconds)');
-    $('shpushnote').textContent=t(
-      'Sendet bei Messwertänderungen (höchstens alle 500 ms). Das Intervall ist der Heartbeat, der unveränderte Werte erneut bestätigt. Der Empfänger muss Shelly-RPC-NotifyStatus über UDP entgegennehmen; die native Shelly-Integration lauscht nicht automatisch auf diesen UDP-Push.',
-      'Sends when measurements change (at most every 500 ms). The interval is the heartbeat that reasserts unchanged values. The receiver must accept Shelly RPC NotifyStatus over UDP; the native Shelly integration does not automatically listen for this UDP push.');
-    $('shdiag').innerHTML=t('Pakete','Packets')+' <code>'+sh.packets+'</code> · '+t('RPC-Anfragen','RPC requests')+' <code>'+sh.requests+'</code> · '+t('Antworten','Replies')+' <code>'+sh.replies_sent+'</code> · '+
+remove duplicate push note    $('shdiag').innerHTML=t('Pakete','Packets')+' <code>'+sh.packets+'</code> · '+t('RPC-Anfragen','RPC requests')+' <code>'+sh.requests+'</code> · '+t('Antworten','Replies')+' <code>'+sh.replies_sent+'</code> · '+
       t('ungültig','invalid')+' <code>'+sh.invalid_packets+'</code> · '+t('ohne Messwert verworfen','no-data drops')+' <code>'+sh.no_data_drops+'</code> · '+
       t('letzte Methode','Last method')+' <code>'+esc(sh.last_method||'–')+'</code> · '+t('letztes Paket vor','last packet')+' <code>'+sh.last_packet_age_s+' s</code> · '+
       t('Push','Push')+' <code>'+(sh.push_enabled?(sh.push_sent+' ('+(sh.push_change_sent||0)+' '+t('Änderungen','changes')+', '+(sh.push_heartbeats||0)+' '+t('Heartbeats','heartbeats')+') / '+sh.push_failures+' '+t('Fehler','errors')):t('aus','off'))+'</code>'+
