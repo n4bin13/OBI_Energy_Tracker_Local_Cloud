@@ -1072,7 +1072,7 @@ Emulation beantwortet die UDP-Broadcast-Anfragen des Jupiters auf **Port 1010** 
 unverändert und unabhängig von der Shelly-TCP-Kommunikation.
 
 Für Shelly-Clients stellt das Gateway zusätzlich einen eigenen HTTP-/WebSocket-RPC-Listener auf **TCP-Port 81**
-bereit: `http://<gateway-ip>:81/rpc/<Methode>` bzw. `ws://<gateway-ip>:81/rpc`. Die mDNS-Dienste
+bereit: `GET /shelly` für die Geräteerkennung, `http://<gateway-ip>:81/rpc/<Methode>` für HTTP-RPC und `ws://<gateway-ip>:81/rpc` für WebSocket-RPC. Die mDNS-Dienste
 `_shelly._tcp` und `_http._tcp` werden beide mit Port 81 angekündigt, damit Discovery und anschließende
 Geräteabfragen denselben RPC-Endpunkt erreichen. Das bestehende OBI-Dashboard bleibt auf **Port 80**; seine
 bisherigen HTTP-RPC-Routen bleiben ebenfalls erhalten. Der optionale EcoTracker-Dienst `_everhome._tcp` bleibt
