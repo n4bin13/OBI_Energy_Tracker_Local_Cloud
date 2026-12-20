@@ -118,7 +118,7 @@ bind + ECDH). Everything was reverse-engineered from firmware `1.2.1`; details i
 | 11 | **Auto-update from GitHub** | pulls the newest release on a schedule (hours or days) — **off by default**, points at this repo or your own fork |
 | 12 | **Large on-device history** | daily summaries always in the small 128 KB partition; on the stock C3 gateway, raw samples use up to **~1.6 MB** of otherwise-unused OTA-partition space, and still survive a firmware update via a small guaranteed reserve |
 | 13 | **EcoFlow STREAM grid meter** | emulates an **everHome EcoTracker IR** (mDNS `_everhome._tcp` + `GET /v1/json`), so an EcoFlow STREAM Ultra / Ultra X / AC Pro adopts a reader **directly and fully locally** as its grid meter — no cloud, no extra device; off by default ([details](#ecoflow-stream)) |
-| 14 | **Marstek Jupiter meter** | emulates the Shelly Pro 3EM RPC profile used by Marstek: UDP/1010, HTTP RPC, mDNS Shelly/HTTP services; aggregate OBI power balanced across three synthetic phases ([details](#marstek-jupiter)) |
+| 14 | **Marstek Jupiter meter** | Shelly Pro 3EM profile for Marstek: UDP/1010 polling, HTTP + WebSocket RPC on TCP/81, mDNS discovery; aggregate OBI power balanced across three synthetic phases ([details](#marstek-jupiter)) |
 
 ## Hardware & wiring
 
@@ -1068,11 +1068,24 @@ bleibt die eine JSON oben; jede Discovery-Entity zeigt nur mit einem `value_temp
 ## Marstek Jupiter als Abnehmer — Shelly-Pro-3EM-Emulation <a id="marstek-jupiter-de"></a>
 
 Ein Marstek Jupiter C Plus kann das Gateway als **lokalen Shelly-Pro-3EM-kompatiblen Zähler** verwenden. Die
-Emulation beantwortet die UDP-Broadcast-Anfragen des Jupiters auf **Port 1010** per Unicast. Zusätzlich stellt sie
-Shelly-HTTP-RPC unter /rpc und /rpc/{Methode} bereit und kündigt _shelly._tcp sowie _http._tcp über den
-bereits vorhandenen mDNS-Responder an. Der optionale EcoTracker-Dienst _everhome._tcp bleibt erhalten.
+Emulation beantwortet die UDP-Broadcast-Anfragen des Jupiters auf **Port 1010** per Unicast. Dieser Pfad bleibt
+unverändert und unabhängig von der Shelly-TCP-Kommunikation.
 
-Optional kann sie Shelly-RPC-**NotifyStatus** per separatem UDP-Socket an einen konfigurierten Empfänger senden. Diese Push-Nachrichten werden bei geänderten Messwerten ausgelöst, frühestens im Abstand von 500 ms; das konfigurierte Intervall (1–3600 s) dient als Heartbeat, der den vollständigen verfügbaren Messzustand erneut überträgt. Bei reinen Änderungen werden nur die betroffenen Komponenten (em:0 bzw. emdata:0) übertragen. Die bestehende UDP/1010-Abfrage des Marstek bleibt davon unabhängig. Der Empfänger braucht einen eigenen UDP-Listener für Shelly-RPC-NotifyStatus; die native Home-Assistant-Shelly-Integration lauscht nicht automatisch auf diese Datagramme. Push ist standardmäßig deaktiviert.
+Für Shelly-Clients stellt das Gateway zusätzlich einen eigenen HTTP-/WebSocket-RPC-Listener auf **TCP-Port 81**
+bereit: `http://<gateway-ip>:81/rpc/<Methode>` bzw. `ws://<gateway-ip>:81/rpc`. Die mDNS-Dienste
+`_shelly._tcp` und `_http._tcp` werden beide mit Port 81 angekündigt, damit Discovery und anschließende
+Geräteabfragen denselben RPC-Endpunkt erreichen. Das bestehende OBI-Dashboard bleibt auf **Port 80**; seine
+bisherigen HTTP-RPC-Routen bleiben ebenfalls erhalten. Der optionale EcoTracker-Dienst `_everhome._tcp` bleibt
+unberührt.
+
+Über die WebSocket-Verbindung verarbeitet das Gateway Shelly-RPC-Anfragen und sendet `NotifyStatus` bei
+Messwertänderungen. Die Übertragung wird auf mindestens 500 ms Abstand begrenzt; alle 5 Sekunden wird ein
+Heartbeat mit dem vollständigen verfügbaren Messzustand gesendet. Pro Gateway wird bewusst nur eine
+gleichzeitige WebSocket-Verbindung angenommen, um den Heap des ESP32-C3 zu begrenzen.
+
+Der zusätzliche, separat konfigurierbare UDP-`NotifyStatus`-Push bleibt optional und ist standardmäßig
+deaktiviert. Er ist nur für eigene UDP-Listener, etwa Node-RED oder eine eigene Integration, gedacht. Die native
+Home-Assistant-Shelly-Integration verwendet den WebSocket-Pfad und lauscht nicht auf diese UDP-Datagramme.
 
 - OBI-Gateway und Jupiter müssen sich im selben LAN bzw. Broadcast-Bereich befinden. Gast-WLAN, Client-Isolation,
   VLAN-Regeln oder Router, die Subnetz-Broadcasts blockieren, können die Erkennung verhindern.
@@ -1089,7 +1102,7 @@ Optional kann sie Shelly-RPC-**NotifyStatus** per separatem UDP-Socket an einen 
   regeln könnte.
 - Im Broadcast-Bereich sollte nur ein Zähleremulator auf UDP 1010 antworten. Ein echter Shelly Pro 3EM oder ein
   weiterer Emulator auf demselben Port kann die Auswahl des Jupiters mehrdeutig machen.
-- Zur Diagnose unter `/api/status` das Objekt `shelly_pro3em` prüfen. Es zeigt Listener-Status, empfangene und
+- Zur Diagnose unter `/api/status` das Objekt `shelly_pro3em` prüfen. Es zeigt UDP- und TCP-Listener, WebSocket-Verbindungsstatus, RPC-Anfragen, empfangene Frames, `NotifyStatus`-Nachrichten und Protokollfehler. Zusätzlich werden freier und minimaler Heap, größter freier Speicherblock, Wi-Fi-RSSI und Stack-Watermark des Web-Tasks ausgegeben.
   ungültige Datagramme, gültige RPC-Anfragen, gesendete Antworten, verworfene Anfragen ohne Messwert, unbekannte
   Methoden, die letzte RPC-Methode sowie Reader-ID, Meldeintervall und Messwertquelle.
 
