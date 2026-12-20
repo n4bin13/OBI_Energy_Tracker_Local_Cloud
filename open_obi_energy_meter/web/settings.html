@@ -390,7 +390,7 @@ $('lshpuship').textContent=t('Empfänger IPv4-Adresse','Receiver IPv4 address');
 $('lshpushport').textContent=t('Empfänger-Port','Receiver port');
 $('lshpushdst').textContent=t('RPC-Zielkennung (dst)','RPC destination ID (dst)');
 $('lshpushsec').textContent=t('Heartbeat / Maximalintervall (Sekunden)','Heartbeat / maximum interval (seconds)');
-$('shpushnote').textContent=t('Der Gateway stellt Shelly HTTP-RPC und WebSocket-RPC über TCP/81 bereit. Home Assistant kann darüber die native Shelly-Integration verwenden und Statusänderungen über NotifyStatus empfangen. Der optionale UDP-Push unten ist nur für eigene Listener gedacht; Marstek fragt weiterhin unverändert UDP/1010 ab.','The gateway exposes Shelly HTTP RPC and WebSocket RPC over TCP/81. Home Assistant can use the native Shelly integration and receive status changes through NotifyStatus. The optional UDP push below is only for custom listeners; Marstek polling remains on UDP/1010.');
+   $('shpushnote').textContent=t('Der Gateway stellt Shelly HTTP-RPC und WebSocket-RPC über TCP/81 bereit. Home Assistant kann darüber die native Shelly-Integration verwenden und Statusänderungen über NotifyStatus empfangen. Der optionale UDP-Push unten ist nur für eigene Listener gedacht; Marstek fragt weiterhin unverändert UDP/1010 ab.','The gateway exposes Shelly HTTP RPC and WebSocket RPC over TCP/81. Home Assistant can use the native Shelly integration and receive status changes through NotifyStatus. The optional UDP push below is only for custom listeners; Marstek polling remains on UDP/1010.');
 $('bsh').textContent=t('Speichern','Save');
 $('hble').textContent=t('BTHome (verschlüsselte BLE-Leistungsausgabe)','BTHome (encrypted BLE power output)');
 $('lbleon').textContent=t('Aktiviert — Leistung verschlüsselt per Bluetooth senden','Enabled — broadcast power over Bluetooth, encrypted');
@@ -495,18 +495,18 @@ async function load(){try{
      $('shpushsec').value=sh.push_interval_s||5;
      shSel=(sh.configured_reader&&sh.configured_reader!=='000000')?sh.configured_reader:'auto';
      const o=$('shreader');if(o.dataset.filled){o.value=shSel;if(!o.value)o.value='auto';}shPhaseChanged();}
-    const stat=!sh.enabled?t('deaktiviert','disabled'):!sh.tcp_listening?t('Shelly-RPC startet','Shelly RPC starting'):t('aktiv – Shelly RPC TCP/81 · Marstek UDP/1010','active — Shelly RPC TCP/81 · Marstek UDP/1010');
+     const stat=!sh.enabled?t('deaktiviert','disabled'):!sh.tcp_listening?t('Shelly-RPC startet','Shelly RPC starting'):t('aktiv – Shelly RPC TCP/81 · Marstek UDP/1010','active — Shelly RPC TCP/81 · Marstek UDP/1010');
     $('shstat').innerHTML=(sh.enabled?'<span class="dot on"></span>':'<span class="dot idle"></span>')+stat+
       (sh.reader_id?' · Reader <code>'+esc(sh.reader_id)+'</code> · '+sh.power_w+' W':' · '+t('kein aktueller Readerwert','no current reader value'));
-    $('shidline').innerHTML=t('Geräte-ID','Device ID')+': <code>'+esc(sh.device_id||'')+'</code> · '+'Shelly RPC/TCP <code>'+(sh.rpc_tcp_port||81)+'</code> · Marstek UDP <code>1010</code>';
+     $('shidline').innerHTML=t('Geräte-ID','Device ID')+': <code>'+esc(sh.device_id||'')+'</code> · Shelly RPC/TCP <code>'+(sh.rpc_tcp_port||81)+'</code> · Marstek UDP <code>1010</code>';
     $('lshpushsec').textContent=t('Heartbeat / Maximalintervall (Sekunden)','Heartbeat / maximum interval (seconds)');
-    $('shdiag').innerHTML=t('UDP-Pakete','UDP packets')+' <code>'+sh.packets+'</code> · '+t('UDP-RPC-Anfragen','UDP RPC requests')+' <code>'+sh.requests+'</code> · '+t('UDP-Antworten','UDP replies')+' <code>'+sh.replies_sent+'</code> · '+
-      t('ungültig','invalid')+' <code>'+sh.invalid_packets+'</code> · '+t('ohne Messwert verworfen','no-data drops')+' <code>'+sh.no_data_drops+'</code> · '+
-      t('letzte UDP-Methode','Last UDP method')+' <code>'+esc(sh.last_method||'–')+'</code> · '+t('letztes Paket vor','last packet')+' <code>'+sh.last_packet_age_s+' s</code> · '+
-      'WS <code>'+(sh.ws_connected?t('verbunden','connected'):t('bereit','ready'))+' / '+(sh.ws_rpc_requests||0)+' RPC / '+(sh.ws_notifications||0)+' NotifyStatus</code> · '+
-      'Heap <code>'+sh.free_heap+' B (min '+sh.min_free_heap+' B), Block '+sh.largest_free_block+' B</code> · Wi-Fi <code>'+sh.wifi_rssi+' dBm</code> · Stack <code>'+sh.web_stack_high_water+' B</code> · '+
-      t('UDP-Push','UDP push')+' <code>'+(sh.push_enabled?(sh.push_sent+' ('+(sh.push_change_sent||0)+' '+t('Änderungen','changes')+', '+(sh.push_heartbeats||0)+' '+t('Heartbeats','heartbeats')+') / '+sh.push_failures+' '+t('Fehler','errors')):t('aus','off'))+'</code>'+
-      (sh.last_push_kind?' · '+t('zuletzt','last')+' <code>'+esc(sh.last_push_kind)+'</code>':'');
+     $('shdiag').innerHTML=t('UDP-Pakete','UDP packets')+' <code>'+sh.packets+'</code> · '+t('UDP-RPC-Anfragen','UDP RPC requests')+' <code>'+sh.requests+'</code> · '+t('UDP-Antworten','UDP replies')+' <code>'+sh.replies_sent+'</code> · '+
+       t('ungültig','invalid')+' <code>'+sh.invalid_packets+'</code> · '+t('ohne Messwert verworfen','no-data drops')+' <code>'+sh.no_data_drops+'</code> · '+
+       t('letzte UDP-Methode','Last UDP method')+' <code>'+esc(sh.last_method||'–')+'</code> · '+t('letztes Paket vor','last packet')+' <code>'+sh.last_packet_age_s+' s</code> · '+
+       'WS <code>'+(sh.ws_connected?t('verbunden','connected'):t('bereit','ready'))+' / '+(sh.ws_rpc_requests||0)+' RPC / '+(sh.ws_notifications||0)+' NotifyStatus / '+(sh.ws_frames_received||0)+' Frames</code> · '+
+       'Heap <code>'+sh.free_heap+' B (min '+sh.min_free_heap+' B), Block '+sh.largest_free_block+' B</code> · Wi-Fi <code>'+sh.wifi_rssi+' dBm</code> · Stack <code>'+sh.web_stack_high_water+' B</code> · '+
+       t('UDP-Push','UDP push')+' <code>'+(sh.push_enabled?(sh.push_sent+' ('+(sh.push_change_sent||0)+' '+t('Änderungen','changes')+', '+(sh.push_heartbeats||0)+' '+t('Heartbeats','heartbeats')+') / '+sh.push_failures+' '+t('Fehler','errors')):t('aus','off'))+'</code>' +
+       (sh.last_push_kind?' · '+t('zuletzt','last')+' <code>'+esc(sh.last_push_kind)+'</code>':'');
    }
    $('tzstat').innerHTML=(s.time_valid?'<span class="dot on"></span>':'<span class="dot idle"></span>')+`${t('Gerätezeit','Device time')}: <code>${s.time||'?'}</code>`+(s.time_valid?'':` · ${t('noch nicht per NTP synchronisiert','not NTP-synced yet')}`);
   if(!tzc){tzc=true;$('tztext').value=s.tz||'';$('ntptext').value=s.ntp||'';$('tzsel').value=s.tz||'';if($('tzsel').value!==(s.tz||''))$('tzsel').value='';}
