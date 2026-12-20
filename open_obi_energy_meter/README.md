@@ -1072,6 +1072,8 @@ Emulation beantwortet die UDP-Broadcast-Anfragen des Jupiters auf **Port 1010** 
 Shelly-HTTP-RPC unter /rpc und /rpc/{Methode} bereit und kündigt _shelly._tcp sowie _http._tcp über den
 bereits vorhandenen mDNS-Responder an. Der optionale EcoTracker-Dienst _everhome._tcp bleibt erhalten.
 
+Optional kann sie Shelly-RPC-**NotifyStatus** per separatem UDP-Socket an einen konfigurierten Empfänger senden. Diese Push-Nachrichten werden bei geänderten Messwerten ausgelöst, frühestens im Abstand von 500 ms; das konfigurierte Intervall (1–3600 s) dient als Heartbeat, der den vollständigen verfügbaren Messzustand erneut überträgt. Bei reinen Änderungen werden nur die betroffenen Komponenten (em:0 bzw. emdata:0) übertragen. Die bestehende UDP/1010-Abfrage des Marstek bleibt davon unabhängig. Der Empfänger braucht einen eigenen UDP-Listener für Shelly-RPC-NotifyStatus; die native Home-Assistant-Shelly-Integration lauscht nicht automatisch auf diese Datagramme. Push ist standardmäßig deaktiviert.
+
 - OBI-Gateway und Jupiter müssen sich im selben LAN bzw. Broadcast-Bereich befinden. Gast-WLAN, Client-Isolation,
   VLAN-Regeln oder Router, die Subnetz-Broadcasts blockieren, können die Erkennung verhindern.
 - Der OBI-Reader muss gekoppelt, diesem Gateway zugewiesen und mit einem aktuellen Messwert verfügbar sein. Die
