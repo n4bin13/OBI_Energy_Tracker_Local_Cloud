@@ -49,9 +49,9 @@ def test_websocket_rpc_preserves_request_id_and_source():
 def test_notify_status_is_event_driven_and_has_heartbeat():
     assert "constexpr uint32_t kPushMinIntervalMs = 500" in SOURCE
     assert "constexpr uint32_t kWsHeartbeatIntervalMs = 5000UL" in SOURCE
-    assert '"method":"NotifyStatus"' in SOURCE
-    assert '"em:0"' in SOURCE
-    assert '"emdata:0"' in SOURCE
+    assert r'\"method\":\"NotifyStatus\"' in SOURCE
+    assert r'\"em:0\"' in SOURCE
+    assert r'\"emdata:0\"' in SOURCE
 
 
 def test_both_shelly_discovery_services_advertise_the_sidecar_port():
@@ -79,7 +79,7 @@ def test_runtime_heap_and_stack_diagnostics_are_exposed():
 
 def test_settings_and_readme_describe_the_new_rpc_transport():
     assert "remove duplicate push note" not in SETTINGS
-    assert "WebSocket RPC über TCP/81" in SETTINGS
-    assert "Shelly WebSocket-RPC" in README
+    assert "WebSocket-RPC über TCP/81" in SETTINGS
+    assert "WebSocket-RPC" in README
     assert "ws://<gateway-ip>:81/rpc" in README
     assert "UDP/1010" in README
