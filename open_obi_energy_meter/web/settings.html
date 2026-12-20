@@ -193,7 +193,7 @@ button:disabled{opacity:.5;cursor:default}
    <div><label id=lshpuship>Empfänger IPv4-Adresse</label><input id=shpuship type=text maxlength=15 placeholder="192.168.1.50"></div>
    <div><label id=lshpushport>Empfänger-Port</label><input id=shpushport type=number min=1 max=65535 value=10101></div>
    <div><label id=lshpushdst>RPC-Zielkennung</label><input id=shpushdst maxlength=39 value=homeassistant></div>
-   <div><label id=lshpushsec>Push-Intervall (Sekunden)</label><input id=shpushsec type=number min=1 max=3600 value=5></div>
+   <div><label id=lshpushsec>Heartbeat / Maximalintervall (Sekunden)</label><input id=shpushsec type=number min=1 max=3600 value=5></div>
   </div>
   <div class=msg id=shpushnote style="margin:4px 0 8px"></div>
   <div class=msg id=shidline style="margin-top:8px"></div>
@@ -499,10 +499,15 @@ async function load(){try{
     $('shstat').innerHTML=(sh.enabled?'<span class="dot on"></span>':'<span class="dot idle"></span>')+stat+
       (sh.reader_id?' · Reader <code>'+esc(sh.reader_id)+'</code> · '+sh.power_w+' W':' · '+t('kein aktueller Readerwert','no current reader value'));
     $('shidline').innerHTML=t('Geräte-ID','Device ID')+': <code>'+esc(sh.device_id||'')+'</code> · '+t('RPC-Port','RPC port')+' <code>1010</code>';
+    $('lshpushsec').textContent=t('Heartbeat / Maximalintervall (Sekunden)','Heartbeat / maximum interval (seconds)');
+    $('shpushnote').textContent=t(
+      'Sendet bei Messwertänderungen (höchstens alle 500 ms). Das Intervall ist der Heartbeat, der unveränderte Werte erneut bestätigt. Der Empfänger muss Shelly-RPC-NotifyStatus über UDP entgegennehmen; die native Shelly-Integration lauscht nicht automatisch auf diesen UDP-Push.',
+      'Sends when measurements change (at most every 500 ms). The interval is the heartbeat that reasserts unchanged values. The receiver must accept Shelly RPC NotifyStatus over UDP; the native Shelly integration does not automatically listen for this UDP push.');
     $('shdiag').innerHTML=t('Pakete','Packets')+' <code>'+sh.packets+'</code> · '+t('RPC-Anfragen','RPC requests')+' <code>'+sh.requests+'</code> · '+t('Antworten','Replies')+' <code>'+sh.replies_sent+'</code> · '+
       t('ungültig','invalid')+' <code>'+sh.invalid_packets+'</code> · '+t('ohne Messwert verworfen','no-data drops')+' <code>'+sh.no_data_drops+'</code> · '+
       t('letzte Methode','Last method')+' <code>'+esc(sh.last_method||'–')+'</code> · '+t('letztes Paket vor','last packet')+' <code>'+sh.last_packet_age_s+' s</code> · '+
-      t('Push','Push')+' <code>'+(sh.push_enabled?(sh.push_sent+' / '+sh.push_failures+' '+t('Fehler','errors')):t('aus','off'))+'</code>';
+      t('Push','Push')+' <code>'+(sh.push_enabled?(sh.push_sent+' ('+(sh.push_change_sent||0)+' '+t('Änderungen','changes')+', '+(sh.push_heartbeats||0)+' '+t('Heartbeats','heartbeats')+') / '+sh.push_failures+' '+t('Fehler','errors')):t('aus','off'))+'</code>'+
+      (sh.last_push_kind?' · '+t('zuletzt','last')+' <code>'+esc(sh.last_push_kind)+'</code>':'');
    }
    $('tzstat').innerHTML=(s.time_valid?'<span class="dot on"></span>':'<span class="dot idle"></span>')+`${t('Gerätezeit','Device time')}: <code>${s.time||'?'}</code>`+(s.time_valid?'':` · ${t('noch nicht per NTP synchronisiert','not NTP-synced yet')}`);
   if(!tzc){tzc=true;$('tztext').value=s.tz||'';$('ntptext').value=s.ntp||'';$('tzsel').value=s.tz||'';if($('tzsel').value!==(s.tz||''))$('tzsel').value='';}
