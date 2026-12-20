@@ -21,6 +21,8 @@ def test_marstek_udp_port_remains_fixed_and_separate():
 def test_shelly_http_and_websocket_share_the_tcp_sidecar():
     assert 'strcmp(httpMethod, "GET") && !strcmp(path, "/rpc") && isUpgrade' in SOURCE
     assert 'strcmp(httpMethod, "GET") && !strncmp(path, "/rpc/", 5)' in SOURCE
+    assert 'strcmp(httpMethod, "GET") && !strcmp(path, "/shelly")' in SOURCE
+    assert "buildDeviceInfo(response, sizeof(response))" in SOURCE
     assert 'strcmp(httpMethod, "POST") && !strcmp(path, "/rpc")' in SOURCE
     assert "g_rpcTcpServer.begin();" in SOURCE
 
