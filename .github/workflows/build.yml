@@ -29,10 +29,6 @@ on:
 permissions:
   contents: write   # needed so the release job can create tags / upload assets
 
-concurrency:
-  group: firmware-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   version:
     name: Resolve version
@@ -209,7 +205,7 @@ jobs:
     name: Publish release
     needs: [ version, build, build-reader, test-bthome ]
     # Only main-branch pushes publish; PRs and manual runs are artifact-only.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     steps:
       - name: Download all built binaries
