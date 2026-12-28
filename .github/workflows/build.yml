@@ -48,7 +48,7 @@ jobs:
       - name: Compute firmware version
         id: v
         run: |
-          base=$(grep -oP 'BASE_VERSION\\s*=\\s*"\\K[^"]+' open_obi_energy_meter/version.py)
+          base=$(grep -oP 'BASE_VERSION\s*=\s*"\K[^"]+' open_obi_energy_meter/version.py)
           latest=$(git tag -l "v${base}.*" | sed "s#^v${base}\\.##" | grep -E '^[0-9]+$' | sort -n | tail -1)
           if [ -z "$latest" ]; then patch=0; else patch=$((latest + 1)); fi
           ver="${base}.${patch}"
