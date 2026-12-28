@@ -80,6 +80,12 @@ uint32_t g_unsupportedCount = 0;
 uint32_t g_sendFailureCount = 0;
 uint32_t g_lastRequestMs = 0;
 char g_lastMethod[64] = "";
+char g_lastRequesterIp[16] = "";
+uint16_t g_lastRequesterPort = 0;
+char g_lastTransport[8] = "";
+uint32_t g_rpcRequestCount = 0;
+uint32_t g_rpcDeniedCount = 0;
+char g_rpcAllowlist[128] = "";
 WebServer *g_httpServer = nullptr;
 
 // Shelly Gen2+ RPC uses one HTTP/WebSocket TCP endpoint. The dashboard owns port 80,
@@ -152,6 +158,42 @@ bool validPushAddress(const char *text, IPAddress *parsed = nullptr) {
   return true;
 }
 
+// Optional exact-IPv4 allowlist for Shelly RPC. Empty means unrestricted LAN access.
+bool validRpcAllowlist(const char *text) {
+  if (!text || !text[0]) return true;
+  const char *p = text; uint8_t count = 0;
+  while (*p) {
+    while (*p == ' ' || *p == '\t') ++p;
+    char token[16] = ""; size_t used = 0;
+    while (*p && *p != ',') { if (used + 1 >= sizeof(token)) return false; token[used++] = *p++; }
+    while (used && (token[used - 1] == ' ' || token[used - 1] == '\t')) --used;
+    token[used] = '\0'; IPAddress parsed;
+    if (!used || !parsed.fromString(token) || ++count > 8) return false;
+    if (*p == ',') { ++p; if (!*p) return false; }
+  }
+  return count > 0;
+}
+bool rpcClientAllowed(const IPAddress &clientIp) {
+  if (!g_rpcAllowlist[0]) return true;
+  const char *p = g_rpcAllowlist;
+  while (*p) {
+    while (*p == ' ' || *p == '\t') ++p;
+    char token[16] = ""; size_t used = 0;
+    while (*p && *p != ',' && used + 1 < sizeof(token)) token[used++] = *p++;
+    while (used && (token[used - 1] == ' ' || token[used - 1] == '\t')) --used;
+    token[used] = '\0'; IPAddress candidate;
+    if (candidate.fromString(token) && candidate[0] == clientIp[0] &&
+        candidate[1] == clientIp[1] && candidate[2] == clientIp[2] && candidate[3] == clientIp[3]) return true;
+    if (*p == ',') ++p;
+  }
+  return false;
+}
+void recordRpcRequest(const char *method, const IPAddress &ip, uint16_t port, const char *transport) {
+  ++g_rpcRequestCount; g_lastRequestMs = millis();
+  if (method) strlcpy(g_lastMethod, method, sizeof(g_lastMethod));
+  const String ipText = ip.toString(); ipText.toCharArray(g_lastRequesterIp, sizeof(g_lastRequesterIp));
+  g_lastRequesterPort = port; strlcpy(g_lastTransport, transport ? transport : "", sizeof(g_lastTransport));
+}
 void loadConfig() {
   if (g_configLoaded) return;
   g_prefs.begin("obishelly", true);
@@ -161,6 +203,8 @@ void loadConfig() {
   g_powerSource = g_prefs.getUChar("src", 0); if (g_powerSource > 2) g_powerSource = 0;
   g_phaseCount = g_prefs.getUChar("phases", 3); if (g_phaseCount != 1 && g_phaseCount != 3) g_phaseCount = 3;
   g_targetPhase = g_prefs.getUChar("target", 0); if (g_targetPhase > 2) g_targetPhase = 0;
+  { String allow = g_prefs.getString("rpc_allow", ""); allow.trim();
+    if (validRpcAllowlist(allow.c_str())) allow.toCharArray(g_rpcAllowlist, sizeof(g_rpcAllowlist)); }
   g_voltage = g_prefs.getUShort("volt", 230); if (g_voltage < 100 || g_voltage > 260) g_voltage = 230;
   g_frequency = g_prefs.getUChar("freq", 50); if (g_frequency != 50 && g_frequency != 60) g_frequency = 50;
   g_pfPercent = g_prefs.getUChar("pf", 100); if (g_pfPercent < 50 || g_pfPercent > 100) g_pfPercent = 100;
@@ -357,37 +401,31 @@ void updateEnergyCounters(const Reader &r, int64_t &importWh, int64_t &exportWh)
 
 bool buildEmStatus(char *out, size_t outSize, Reader *reader, int32_t &powerOut) {
   if (!reader || !livePower(*reader, powerOut)) return false;
-
-  // Aggregate OBI power is either balanced across three synthetic phases or placed
-  // wholly on the selected phase. This is a mapping option, not true phase metering.
+  // Legacy Pro3EM response retained for Marstek UDP/1010. In mono mode only
+  // the selected leg reports voltage/frequency; unused legs are inactive.
   const double total = (double)powerOut;
-  double phaseA, phaseB, phaseC;
-  splitPhases(total, phaseA, phaseB, phaseC);
-  const double voltage = (double)g_voltage;
-  const double pf = (double)g_pfPercent / 100.0;
-  const double apparentA = fabs(phaseA) / pf;
-  const double apparentB = fabs(phaseB) / pf;
-  const double apparentC = fabs(phaseC) / pf;
-  const double currentA = apparentA / voltage;
-  const double currentB = apparentB / voltage;
-  const double currentC = apparentC / voltage;
-  const double totalCurrent = (fabs(total) / pf) / voltage;
-  const double totalApparent = fabs(total) / pf;
-
+  double phaseA, phaseB, phaseC; splitPhases(total, phaseA, phaseB, phaseC);
+  const double voltage = (double)g_voltage, pf = (double)g_pfPercent / 100.0;
+  const double apparentA = fabs(phaseA) / pf, apparentB = fabs(phaseB) / pf, apparentC = fabs(phaseC) / pf;
+  const double voltageA = (g_phaseCount == 1 && g_targetPhase != 0) ? 0.0 : voltage;
+  const double voltageB = (g_phaseCount == 1 && g_targetPhase != 1) ? 0.0 : voltage;
+  const double voltageC = (g_phaseCount == 1 && g_targetPhase != 2) ? 0.0 : voltage;
+  const double pfA = voltageA > 0 ? pf : 0.0, pfB = voltageB > 0 ? pf : 0.0, pfC = voltageC > 0 ? pf : 0.0;
+  const double freqA = voltageA > 0 ? (double)g_frequency : 0.0;
+  const double freqB = voltageB > 0 ? (double)g_frequency : 0.0;
+  const double freqC = voltageC > 0 ? (double)g_frequency : 0.0;
   const int written = snprintf(out, outSize,
     "{\"id\":0,"
-    "\"a_current\":%.2f,\"a_voltage\":%u.0,\"a_act_power\":%.2f,\"a_aprt_power\":%.2f,\"a_pf\":%.2f,\"a_freq\":%u.0,"
-    "\"b_current\":%.2f,\"b_voltage\":%u.0,\"b_act_power\":%.2f,\"b_aprt_power\":%.2f,\"b_pf\":%.2f,\"b_freq\":%u.0,"
-    "\"c_current\":%.2f,\"c_voltage\":%u.0,\"c_act_power\":%.2f,\"c_aprt_power\":%.2f,\"c_pf\":%.2f,\"c_freq\":%u.0,"
-    "\"n_current\":null,\"total_current\":%.2f,\"total_act_power\":%ld,\"total_aprt_power\":%.2f,"
-    "\"user_calibrated_phase\":[]}",
-    currentA, (unsigned)g_voltage, phaseA, apparentA, pf, (unsigned)g_frequency,
-    currentB, (unsigned)g_voltage, phaseB, apparentB, pf, (unsigned)g_frequency,
-    currentC, (unsigned)g_voltage, phaseC, apparentC, pf, (unsigned)g_frequency,
-    totalCurrent, (long)powerOut, totalApparent);
+    "\"a_current\":%.2f,\"a_voltage\":%.1f,\"a_act_power\":%.2f,\"a_aprt_power\":%.2f,\"a_pf\":%.2f,\"a_freq\":%.1f,"
+    "\"b_current\":%.2f,\"b_voltage\":%.1f,\"b_act_power\":%.2f,\"b_aprt_power\":%.2f,\"b_pf\":%.2f,\"b_freq\":%.1f,"
+    "\"c_current\":%.2f,\"c_voltage\":%.1f,\"c_act_power\":%.2f,\"c_aprt_power\":%.2f,\"c_pf\":%.2f,\"c_freq\":%.1f,"
+    "\"n_current\":null,\"total_current\":%.2f,\"total_act_power\":%ld,\"total_aprt_power\":%.2f,\"user_calibrated_phase\":[]}",
+    fabs(phaseA) / voltage, voltageA, phaseA, apparentA, pfA, freqA,
+    fabs(phaseB) / voltage, voltageB, phaseB, apparentB, pfB, freqB,
+    fabs(phaseC) / voltage, voltageC, phaseC, apparentC, pfC, freqC,
+    (fabs(total) / pf) / voltage, (long)powerOut, fabs(total) / pf);
   return written > 0 && (size_t)written < outSize;
 }
-
 bool buildEmDataStatus(char *out, size_t outSize, Reader *reader) {
   if (!reader || obi_na(reader->import_)) return false;
   loadCounterState();
@@ -415,17 +453,61 @@ bool buildEmConfig(char *out, size_t outSize) {
   const char phase = (g_phaseCount == 1) ? (char)('a' + g_targetPhase) : 'a';
   const int written = snprintf(out, outSize,
     "{\"id\":0,\"name\":null,\"blink_mode_selector\":\"active_energy\","
-    "\"phase_selector\":\"%c\",\"monitor_phase_sequence\":true,\"reverse\":{},\"ct_type\":\"120A\"}", phase);
+    "\"phase_selector\":\"%c\",\"monitor_phase_sequence\":%s,\"reverse\":{},\"ct_type\":\"120A\"}",
+    phase, g_phaseCount == 1 ? "false" : "true");
   return written > 0 && (size_t)written < outSize;
 }
+
+// Shelly's monophase profile uses EM1 / EM1Data components. OBI provides one
+// aggregate value, so exactly one meter instance is exposed in mono mode.
+bool buildEm1Status(char *out, size_t outSize, Reader *reader, int32_t &powerOut) {
+  if (!reader || !livePower(*reader, powerOut)) return false;
+  const double pf = (double)g_pfPercent / 100.0;
+  const double apparent = fabs((double)powerOut) / pf;
+  const double current = apparent / (double)g_voltage;
+  const int written = snprintf(out, outSize,
+    "{\"id\":0,\"voltage\":%.1f,\"current\":%.3f,\"act_power\":%ld,"
+    "\"aprt_power\":%.2f,\"pf\":%.2f,\"freq\":%u.0,\"calibration\":\"factory\"}",
+    (double)g_voltage, current, (long)powerOut, apparent, pf, (unsigned)g_frequency);
+  return written > 0 && (size_t)written < outSize;
+}
+bool buildEm1DataStatus(char *out, size_t outSize, Reader *reader) {
+  if (!reader || obi_na(reader->import_)) return false;
+  loadCounterState();
+  if (obi_na(reader->export_) && !g_haveExportCounter) return false;
+  int64_t importWh = 0, exportWh = 0;
+  updateEnergyCounters(*reader, importWh, exportWh);
+  const int written = snprintf(out, outSize,
+    "{\"id\":0,\"total_act_energy\":%.2f,\"total_act_ret_energy\":%.2f}",
+    (double)importWh, (double)exportWh);
+  return written > 0 && (size_t)written < outSize;
+}
+bool buildEm1Config(char *out, size_t outSize) {
+  const char *phase = g_targetPhase == 0 ? "L1" : (g_targetPhase == 1 ? "L2" : "L3");
+  const int written = snprintf(out, outSize,
+    "{\"id\":0,\"name\":\"OBI net meter %s\",\"reverse\":false,\"ct_type\":\"120A\"}", phase);
+  return written > 0 && (size_t)written < outSize;
+}
+bool buildShellyMeterStatus(char *out, size_t outSize, Reader *reader, int32_t &powerOut) {
+  return g_phaseCount == 1 ? buildEm1Status(out, outSize, reader, powerOut) : buildEmStatus(out, outSize, reader, powerOut);
+}
+bool buildShellyMeterDataStatus(char *out, size_t outSize, Reader *reader) {
+  return g_phaseCount == 1 ? buildEm1DataStatus(out, outSize, reader) : buildEmDataStatus(out, outSize, reader);
+}
+bool buildShellyMeterConfig(char *out, size_t outSize) {
+  return g_phaseCount == 1 ? buildEm1Config(out, outSize) : buildEmConfig(out, outSize);
+}
+const char *shellyMeterKey() { return g_phaseCount == 1 ? "em1:0" : "em:0"; }
+const char *shellyMeterDataKey() { return g_phaseCount == 1 ? "em1data:0" : "emdata:0"; }
+const char *shellyProfileName() { return g_phaseCount == 1 ? "monophase" : "triphase"; }
 
 bool buildDeviceInfo(char *out, size_t outSize) {
   initIdentity();
   const int written = snprintf(out, outSize,
     "{\"id\":\"%s\",\"mac\":\"%s\",\"slot\":1,\"model\":\"SPEM-003CEBEU\","
     "\"gen\":2,\"fw_id\":\"%s\",\"ver\":\"%s\",\"app\":\"Pro3EM\","
-    "\"auth_en\":false,\"auth_domain\":null,\"profile\":\"triphase\"}",
-    g_deviceId, g_macUpper, kShellyFwId, kShellyVersion);
+    "\"auth_en\":false,\"auth_domain\":null,\"profile\":\"%s\"}",
+    g_deviceId, g_macUpper, kShellyFwId, kShellyVersion, shellyProfileName());
   return written > 0 && (size_t)written < outSize;
 }
 
@@ -491,34 +573,28 @@ bool buildSysConfig(char *out, size_t outSize) {
   const char *listenPort = g_enabled ? "1010" : "null";
   const int written = snprintf(out, outSize,
     "{\"device\":{\"name\":null,\"mac\":\"%s\",\"fw_id\":\"%s\",\"eco_mode\":false,"
-    "\"profile\":\"triphase\",\"discoverable\":false},"
+    "\"profile\":\"%s\",\"discoverable\":false},"
     "\"location\":{\"tz\":\"Europe/Berlin\",\"lat\":0.0,\"lon\":0.0},"
     "\"debug\":{\"mqtt\":{\"enable\":false},\"websocket\":{\"enable\":false},\"udp\":{\"addr\":null}},"
     "\"ui_data\":{},\"rpc_udp\":{\"dst_addr\":%s,\"listen_port\":%s},"
     "\"sntp\":{\"server\":null},\"cfg_rev\":10}",
-    g_macUpper, kShellyFwId, dstJson, listenPort);
+    g_macUpper, kShellyFwId, shellyProfileName(), dstJson, listenPort);
   return written > 0 && (size_t)written < outSize;
 }
 
 bool buildShellyConfig(char *out, size_t outSize) {
-  char emConfig[256];
-  char sysConfig[900];
-  if (!buildEmConfig(emConfig, sizeof(emConfig)) ||
-      !buildSysConfig(sysConfig, sizeof(sysConfig))) return false;
-
-  const IPAddress ip = WiFi.localIP();
-  const IPAddress mask = WiFi.subnetMask();
-  const IPAddress gw = WiFi.gatewayIP();
-  const IPAddress dns = WiFi.dnsIP();
+  char meterConfig[256], sysConfig[900];
+  if (!buildShellyMeterConfig(meterConfig, sizeof(meterConfig)) || !buildSysConfig(sysConfig, sizeof(sysConfig))) return false;
+  const IPAddress ip = WiFi.localIP(), mask = WiFi.subnetMask(), gw = WiFi.gatewayIP(), dns = WiFi.dnsIP();
   const String ssid = jsonQuote(WiFi.SSID());
   const int written = snprintf(out, outSize,
     "{\"ble\":{\"enable\":false},\"cloud\":{\"enable\":false,\"server\":null},"
-    "\"em:0\":%s,\"sys\":%s,"
+    "\"%s\":%s,\"sys\":%s,"
     "\"wifi\":{\"sta\":{\"ssid\":%s,\"is_open\":false,\"enable\":true,\"ipv4mode\":\"dhcp\","
     "\"ip\":\"%u.%u.%u.%u\",\"netmask\":\"%u.%u.%u.%u\","
     "\"gw\":\"%u.%u.%u.%u\",\"nameserver\":\"%u.%u.%u.%u\"},"
     "\"ws\":{\"enable\":false,\"server\":null,\"ssl_ca\":\"ca.pem\"}}}",
-    emConfig, sysConfig, ssid.c_str(),
+    shellyMeterKey(), meterConfig, sysConfig, ssid.c_str(),
     (unsigned int)ip[0], (unsigned int)ip[1], (unsigned int)ip[2], (unsigned int)ip[3],
     (unsigned int)mask[0], (unsigned int)mask[1], (unsigned int)mask[2], (unsigned int)mask[3],
     (unsigned int)gw[0], (unsigned int)gw[1], (unsigned int)gw[2], (unsigned int)gw[3],
@@ -527,15 +603,10 @@ bool buildShellyConfig(char *out, size_t outSize) {
 }
 
 bool buildShellyStatus(char *out, size_t outSize, Reader *reader, int32_t power) {
-  char em[768];
-  char emdata[512] = "{}";
-  char sys[640];
-  char wifi[256];
-  if (!buildEmStatus(em, sizeof(em), reader, power) ||
-      !buildSysStatus(sys, sizeof(sys)) ||
-      !buildWifiStatus(wifi, sizeof(wifi))) return false;
-  const bool haveEnergy = buildEmDataStatus(emdata, sizeof(emdata), reader);
-
+  char meter[768], meterData[512] = "{}", sys[640], wifi[256];
+  if (!buildShellyMeterStatus(meter, sizeof(meter), reader, power) ||
+      !buildSysStatus(sys, sizeof(sys)) || !buildWifiStatus(wifi, sizeof(wifi))) return false;
+  const bool haveEnergy = buildShellyMeterDataStatus(meterData, sizeof(meterData), reader);
   double temperature = 25.0;
 #ifdef ESP32
   temperature = temperatureRead();
@@ -544,19 +615,18 @@ bool buildShellyStatus(char *out, size_t outSize, Reader *reader, int32_t power)
   if (haveEnergy) {
     written = snprintf(out, outSize,
       "{\"ble\":{},\"bthome\":{},\"cloud\":{\"connected\":false},"
-      "\"em:0\":%s,\"emdata:0\":%s,\"eth\":{\"ip\":null,\"ip6\":null},\"modbus\":{},"
+      "\"%s\":%s,\"%s\":%s,\"eth\":{\"ip\":null,\"ip6\":null},\"modbus\":{},"
       "\"mqtt\":{\"connected\":false},\"sys\":%s,"
       "\"temperature:0\":{\"id\":0,\"tC\":%.2f,\"tF\":%.2f},\"wifi\":%s}",
-      em, emdata, sys, temperature, (temperature * 9.0 / 5.0) + 32.0, wifi);
+      shellyMeterKey(), meter, shellyMeterDataKey(), meterData, sys, temperature,
+      (temperature * 9.0 / 5.0) + 32.0, wifi);
   } else {
-    // Current active power remains useful even when cumulative energy registers are unavailable.
-    // Omit that component rather than dropping the whole GetStatus response or inventing zero totals.
     written = snprintf(out, outSize,
       "{\"ble\":{},\"bthome\":{},\"cloud\":{\"connected\":false},"
-      "\"em:0\":%s,\"eth\":{\"ip\":null,\"ip6\":null},\"modbus\":{},"
+      "\"%s\":%s,\"eth\":{\"ip\":null,\"ip6\":null},\"modbus\":{},"
       "\"mqtt\":{\"connected\":false},\"sys\":%s,"
       "\"temperature:0\":{\"id\":0,\"tC\":%.2f,\"tF\":%.2f},\"wifi\":%s}",
-      em, sys, temperature, (temperature * 9.0 / 5.0) + 32.0, wifi);
+      shellyMeterKey(), meter, sys, temperature, (temperature * 9.0 / 5.0) + 32.0, wifi);
   }
   return written > 0 && (size_t)written < outSize;
 }
@@ -576,9 +646,22 @@ bool buildRpcResult(const char *method, char *out, size_t outSize) {
   if (!strcmp(method, "Shelly.ListMethods")) {
     const int written = snprintf(out, outSize,
       "{\"methods\":[\"EM.GetStatus\",\"EM.GetConfig\",\"EMData.GetStatus\","
+      "\"EM1.GetStatus\",\"EM1.GetConfig\",\"EM1Data.GetStatus\","
       "\"Shelly.GetComponents\",\"Shelly.GetConfig\",\"Shelly.GetDeviceInfo\","
       "\"Shelly.GetStatus\",\"Sys.GetConfig\",\"Sys.GetStatus\",\"WiFi.GetStatus\"]}");
     return written > 0 && (size_t)written < outSize;
+  }
+  if (!strcmp(method, "EM1.GetStatus")) {
+    if (g_phaseCount != 1 || !havePower) return false;
+    return buildEm1Status(out, outSize, reader, power);
+  }
+  if (!strcmp(method, "EM1.GetConfig")) {
+    if (g_phaseCount != 1) return false;
+    return buildEm1Config(out, outSize);
+  }
+  if (!strcmp(method, "EM1Data.GetStatus")) {
+    if (g_phaseCount != 1) return false;
+    return buildEm1DataStatus(out, outSize, reader);
   }
   if (!strcmp(method, "EM.GetStatus")) {
     if (!havePower) return false;
@@ -592,17 +675,15 @@ bool buildRpcResult(const char *method, char *out, size_t outSize) {
 
   if (!strcmp(method, "Shelly.GetComponents")) {
     if (!havePower) return false;
-    char em[768];
-    char emdata[512] = "{}";
-    char emConfig[256];
-    if (!buildEmStatus(em, sizeof(em), reader, power) ||
-        !buildEmConfig(emConfig, sizeof(emConfig))) return false;
-    (void)buildEmDataStatus(emdata, sizeof(emdata), reader);
+    char meter[768], meterData[512] = "{}", meterConfig[256];
+    if (!buildShellyMeterStatus(meter, sizeof(meter), reader, power) ||
+        !buildShellyMeterConfig(meterConfig, sizeof(meterConfig))) return false;
+    (void)buildShellyMeterDataStatus(meterData, sizeof(meterData), reader);
     const int written = snprintf(out, outSize,
-      "{\"components\":[{\"key\":\"em:0\",\"status\":%s,\"config\":%s},"
-      "{\"key\":\"emdata:0\",\"status\":%s,\"config\":{}}],"
+      "{\"components\":[{\"key\":\"%s\",\"status\":%s,\"config\":%s},"
+      "{\"key\":\"%s\",\"status\":%s,\"config\":{}}],"
       "\"cfg_rev\":1,\"offset\":0,\"total\":2}",
-      em, emConfig, emdata);
+      shellyMeterKey(), meter, meterConfig, shellyMeterDataKey(), meterData);
     return written > 0 && (size_t)written < outSize;
   }
   if (!strcmp(method, "Script.GetCode")) {
@@ -794,6 +875,8 @@ void copySafeRpcSource(const char *raw, char *safe, size_t safeSize) {
 bool isKnownMethodWithoutLiveData(const char *method) {
   return !strcmp(method, "EM.GetStatus") ||
          !strcmp(method, "EMData.GetStatus") ||
+         !strcmp(method, "EM1.GetStatus") ||
+         !strcmp(method, "EM1Data.GetStatus") ||
          !strcmp(method, "Shelly.GetStatus") ||
          !strcmp(method, "Shelly.GetComponents");
 }
