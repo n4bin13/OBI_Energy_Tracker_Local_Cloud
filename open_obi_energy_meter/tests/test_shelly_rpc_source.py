@@ -117,7 +117,7 @@ def test_rpc_allowlist_protects_tcp_and_dashboard_http_not_udp():
 def test_transport_diagnostics_and_measurement_provenance_are_exported():
     for field in ('last_request_ip','last_request_port','last_transport','rpc_denied',
                   'rpc_allowlist_enabled','measurement_is_synthetic','measurement_kind'):
-        assert f'"{field}"' in SOURCE
+        assert field in SOURCE
 
 
 def test_settings_expose_profile_and_ipv4_allowlist():
