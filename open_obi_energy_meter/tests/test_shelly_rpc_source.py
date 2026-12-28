@@ -76,7 +76,7 @@ def test_runtime_heap_and_stack_diagnostics_are_exposed():
         "ws_rpc_requests",
         "ws_notifications",
     ):
-        assert f'\\"{field}\\"' in SOURCE
+        assert f'\\"{field}\\":' in SOURCE
 
 
 def test_settings_and_readme_describe_the_new_rpc_transport():
