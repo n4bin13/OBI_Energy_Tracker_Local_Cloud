@@ -48,11 +48,12 @@ jobs:
       - name: Compute firmware version
         id: v
         run: |
-          base=$(grep -oP 'BASE_VERSION\s*=\s*"\K[^"]+' open_obi_energy_meter/version.py)
-          # next patch = highest existing v<base>.<n> tag + 1, or 0 if none yet
-          latest=$(git tag -l "v${base}.*" | sed "s#^v${base}\.##" | grep -E '^[0-9]+
+          base=$(grep -oP 'BASE_VERSION\\s*=\\s*"\\K[^"]+' open_obi_energy_meter/version.py)
+          latest=$(git tag -l "v${base}.*" | sed "s#^v${base}\\.##" | grep -E '^[0-9]+$' | sort -n | tail -1)
+          if [ -z "$latest" ]; then patch=0; else patch=$((latest + 1)); fi
+          ver="${base}.${patch}"
           echo "version=$ver" >> "$GITHUB_OUTPUT"
-          echo "tag=v$ver"    >> "$GITHUB_OUTPUT"
+          echo "tag=v$ver" >> "$GITHUB_OUTPUT"
           echo "Firmware version: $ver"
 
   test-bthome:
@@ -207,8 +208,6 @@ jobs:
   release:
     name: Publish release
     needs: [ version, build, build-reader, test-bthome ]
-    # Auto-release on every push to main; also attach to a manually published release.
-    # PRs and plain workflow_dispatch runs only produce artifacts (no release).
     # Only main-branch pushes publish; PRs and manual runs are artifact-only.
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
@@ -228,12 +227,6 @@ jobs:
           generate_release_notes: true
           files: dist/*.bin
           fail_on_unmatched_files: true
- | sort -n | tail -1)
-          if [ -z "$latest" ]; then patch=0; else patch=$((latest + 1)); fi
-          ver="${base}.${patch}"
-          echo "version=$ver" >> "$GITHUB_OUTPUT"
-          echo "tag=v$ver"    >> "$GITHUB_OUTPUT"
-          echo "Firmware version: $ver"
 
   test-bthome:
     name: Test BTHome packets and lifecycle

@@ -45,8 +45,10 @@ jobs:
       - name: Select next diagnostic firmware version
         shell: bash
         run: |
-          BASE=$(grep -oP 'BASE_VERSION\s*=\s*"\K[^"]+' open_obi_energy_meter/version.py)
-          LATEST=$(git tag -l "v${BASE}.*" | sed "s#^v${BASE}\.##" | grep -E '^[0-9]+
+          BASE=$(grep -oP 'BASE_VERSION\\s*=\\s*"\\K[^"]+' open_obi_energy_meter/version.py)
+          LATEST=$(git tag -l "v${BASE}.*" | sed "s#^v${BASE}\\.##" | grep -E '^[0-9]+$' | sort -n | tail -1)
+          if [ -z "$LATEST" ]; then PATCH=0; else PATCH=$((LATEST + 1)); fi
+          echo "FW_VERSION_OVERRIDE=${BASE}.${PATCH}" >> "$GITHUB_ENV"
 
       - name: Build OBI ESP32-C3 target with Shelly Pro 3EM
         working-directory: open_obi_energy_meter
