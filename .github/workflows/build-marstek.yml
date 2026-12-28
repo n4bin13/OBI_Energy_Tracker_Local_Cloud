@@ -46,7 +46,7 @@ jobs:
         shell: bash
         run: |
           BASE=$(grep -oP 'BASE_VERSION\s*=\s*"\K[^"]+' open_obi_energy_meter/version.py)
-          LATEST=$(git tag -l "v${BASE}.*" | sed "s#^v${BASE}\\.##" | grep -E '^[0-9]+$' | sort -n | tail -1)
+          LATEST=$(git tag -l "v${BASE}.*" | sed "s#^v${BASE}\.##" | grep -E '^[0-9]+$' | sort -n | tail -1)
           if [ -z "$LATEST" ]; then PATCH=0; else PATCH=$((LATEST + 1)); fi
           echo "FW_VERSION_OVERRIDE=${BASE}.${PATCH}" >> "$GITHUB_ENV"
 
@@ -72,4 +72,3 @@ jobs:
             dist/SHA256SUMS.txt
           retention-days: 30
           if-no-files-found: error
-
