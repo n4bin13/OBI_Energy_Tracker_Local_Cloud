@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-obi-c3:
@@ -39,23 +39,28 @@ jobs:
           sudo apt-get install -y g++ libssl-dev
           python -m pip install -r open_obi_energy_meter/tests/requirements.txt
 
-      - name: Run upstream host tests
+      - name: Run upstream and Shelly contract tests
         run: python -m pytest open_obi_energy_meter/tests -q
 
       - name: Install PlatformIO
         run: python -m pip install --upgrade platformio
 
-      - name: Build original OBI ESP32-C3 target
+      - name: Select a unique custom firmware version
+        shell: bash
+        run: |
+          PATCH=$((98 + GITHUB_RUN_NUMBER))
+          VERSION="1.2.${PATCH}"
+          echo "FW_VERSION_OVERRIDE=${VERSION}" >> "$GITHUB_ENV"
+
+      - name: Build OBI ESP32-C3 target with Shelly Pro 3EM
         working-directory: open_obi_energy_meter
-        env:
-          FW_VERSION_OVERRIDE: 1.2.95
         run: pio run -e obi_gateway_c3
 
       - name: Stage firmware and checksum
         shell: bash
         run: |
           mkdir -p dist
-          cp open_obi_energy_meter/.pio/build/obi_gateway_c3/firmware.bin dist/obi_gateway_c3-marstek-${GITHUB_SHA:0:8}.bin
+          cp "open_obi_energy_meter/.pio/build/obi_gateway_c3/firmware.bin" "dist/obi_gateway_c3-${FW_VERSION_OVERRIDE}.bin"
           cd dist
           sha256sum *.bin > SHA256SUMS.txt
           cat SHA256SUMS.txt
@@ -63,9 +68,28 @@ jobs:
       - name: Upload firmware artifact
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: obi-gateway-c3-marstek
+          name: obi-gateway-c3-marstek-${{ github.run_number }}
           path: |
             dist/*.bin
             dist/SHA256SUMS.txt
-          retention-days: 14
+          retention-days: 30
           if-no-files-found: error
+
+      - name: Publish latest Shelly-preserving OTA release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.FW_VERSION_OVERRIDE }}
+          name: Open OBI Marstek custom v${{ env.FW_VERSION_OVERRIDE }}
+          target_commitish: ${{ github.sha }}
+          body: |
+            Custom firmware built from this fork.
+            Includes the maintained Shelly Pro 3EM / Marstek Jupiter emulator.
+            This release feed is separate from the upstream stock firmware.
+          files: |
+            dist/obi_gateway_c3-${{ env.FW_VERSION_OVERRIDE }}.bin
+            dist/SHA256SUMS.txt
+          make_latest: true
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
