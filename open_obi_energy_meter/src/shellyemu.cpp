@@ -944,8 +944,7 @@ void handleUdpPacket(int packetSize) {
   const IPAddress remoteIp = g_udp.remoteIP();
   const uint16_t remotePort = g_udp.remotePort();
   ++g_requestCount;
-  g_lastRequestMs = millis();
-  strlcpy(g_lastMethod, method, sizeof(g_lastMethod));
+  recordRpcRequest(method, remoteIp, remotePort, "UDP");
   const bool shouldLog = g_requestCount == 1 || g_requestCount % 100 == 0;
 
   char result[kResultSize] = "";
@@ -987,6 +986,14 @@ void handleUdpPacket(int packetSize) {
 
 void sendHttpMethod(const char *method) {
   if (!g_httpServer) return;
+  const IPAddress remoteIp = g_httpServer->client().remoteIP();
+  const uint16_t remotePort = g_httpServer->client().remotePort();
+  if (!rpcClientAllowed(remoteIp)) {
+    ++g_rpcDeniedCount;
+    g_httpServer->send(403, "application/json", "{\"error\":{\"code\":-32003,\"message\":\"Client not allowed\"}}");
+    return;
+  }
+  recordRpcRequest(method, remoteIp, remotePort, "HTTP");
   if (!shellyemu_enabled()) {
     g_httpServer->send(503, "application/json", "{\"error\":{\"code\":-32000,\"message\":\"Shelly emulator disabled\"}}");
     return;
@@ -1007,6 +1014,13 @@ void sendHttpMethod(const char *method) {
 
 void handleHttpRpc() {
   if (!g_httpServer) return;
+  const IPAddress remoteIp = g_httpServer->client().remoteIP();
+  const uint16_t remotePort = g_httpServer->client().remotePort();
+  if (!rpcClientAllowed(remoteIp)) {
+    ++g_rpcDeniedCount;
+    g_httpServer->send(403, "application/json", "{\"error\":{\"code\":-32003,\"message\":\"Client not allowed\"}}");
+    return;
+  }
   if (!shellyemu_enabled()) {
     g_httpServer->send(503, "application/json", "{\"error\":{\"code\":-32000,\"message\":\"Shelly emulator disabled\"}}");
     return;
@@ -1029,6 +1043,7 @@ void handleHttpRpc() {
     copySafeRpcSource(requestSource, safeSource, sizeof(safeSource));
   }
   const long id = readJsonLong(body.c_str(), "id", 0);
+  recordRpcRequest(method, remoteIp, remotePort, "HTTP");
   char result[kResultSize] = "";
   char response[kResponseSize] = "";
   const bool ok = buildRpcResult(method, result, sizeof(result));
@@ -1099,6 +1114,7 @@ bool startsWithNoCase(const char *value, const char *prefix) {
 void writeRpcHttpResponse(WiFiClient &client, int status, const char *body) {
   const char *reason = status == 200 ? "OK" :
                        status == 400 ? "Bad Request" :
+                       status == 403 ? "Forbidden" :
                        status == 404 ? "Not Found" :
                        status == 426 ? "Upgrade Required" :
                        status == 503 ? "Service Unavailable" : "Internal Server Error";
@@ -1260,6 +1276,7 @@ void handleRpcTcpHttp(WiFiClient &client) {
   // Home Assistant first probes GET /shelly on the discovered mDNS port before opening /rpc.
   // Return the same Gen2 device metadata as Shelly.GetDeviceInfo, without an RPC envelope.
   if (!strcmp(httpMethod, "GET") && !strcmp(path, "/shelly")) {
+    recordRpcRequest("Shelly.GetDeviceInfo", client.remoteIP(), client.remotePort(), "TCP");
     if (!buildDeviceInfo(response, sizeof(response))) {
       status = 500;
       strlcpy(response, "{\"error\":{\"code\":-32603,\"message\":\"Device info unavailable\"}}", sizeof(response));
@@ -1275,6 +1292,7 @@ void handleRpcTcpHttp(WiFiClient &client) {
         status = 400;
         strlcpy(response, "{\"error\":{\"code\":-32600,\"message\":\"Invalid method\"}}", sizeof(response));
       } else {
+        recordRpcRequest(method, client.remoteIP(), client.remotePort(), "TCP");
         char result[kResultSize] = "";
         if (buildRpcResult(method, result, sizeof(result))) strlcpy(response, result, sizeof(response));
         else if (isKnownMethodWithoutLiveData(method)) {
@@ -1305,6 +1323,7 @@ void handleRpcTcpHttp(WiFiClient &client) {
           status = 400;
           strlcpy(response, "{\"error\":{\"code\":-32600,\"message\":\"Invalid request\"}}", sizeof(response));
         } else {
+          recordRpcRequest(method, client.remoteIP(), client.remotePort(), "TCP");
           if (readJsonString(body, "src", requestSource, sizeof(requestSource)))
             copySafeRpcSource(requestSource, safeSource, sizeof(safeSource));
           const long id = readJsonLong(body, "id", 0);
@@ -1354,8 +1373,7 @@ void handleWebSocketRpcMessage(char *json) {
     if (safeSource[0]) strlcpy(g_wsClientSource, safeSource, sizeof(g_wsClientSource));
   }
   ++g_wsRpcRequests;
-  strlcpy(g_lastMethod, method, sizeof(g_lastMethod));
-  g_lastRequestMs = millis();
+  recordRpcRequest(method, g_wsClient.remoteIP(), g_wsClient.remotePort(), "WS");
 
   char result[kResultSize] = "";
   char response[kResponseSize] = "";
@@ -1479,7 +1497,7 @@ void serviceWebSocketNotify() {
   Reader *reader = activeReader();
   int32_t power = 0;
   char em[768] = "";
-  if (!reader || !buildEmStatus(em, sizeof(em), reader, power)) {
+  if (!reader || !buildShellyMeterStatus(em, sizeof(em), reader, power)) {
     if (!g_wsDataUnavailable) g_wsDataUnavailable = true;
     g_wsHaveSnapshot = false;
     return;
@@ -1493,7 +1511,7 @@ void serviceWebSocketNotify() {
   g_wsDataUnavailable = false;
 
   char emdata[512] = "";
-  const bool haveEnergy = buildEmDataStatus(emdata, sizeof(emdata), reader);
+  const bool haveEnergy = buildShellyMeterDataStatus(emdata, sizeof(emdata), reader);
   const bool powerChanged = !g_wsHaveSnapshot || strcmp(em, g_wsLastEm) != 0;
   const bool energyChanged = haveEnergy &&
       (!g_wsHaveSnapshot || strcmp(emdata, g_wsLastEmData) != 0);
@@ -1508,12 +1526,12 @@ void serviceWebSocketNotify() {
   if (written <= 0 || (size_t)written >= sizeof(params)) return;
   size_t used = (size_t)written;
   if (heartbeatDue || powerChanged) {
-    written = snprintf(params + used, sizeof(params) - used, ",\"em:0\":%s", em);
+    written = snprintf(params + used, sizeof(params) - used, ",\"%s\":%s", shellyMeterKey(), em);
     if (written <= 0 || (size_t)written >= sizeof(params) - used) return;
     used += (size_t)written;
   }
   if (haveEnergy && (heartbeatDue || energyChanged)) {
-    written = snprintf(params + used, sizeof(params) - used, ",\"emdata:0\":%s", emdata);
+    written = snprintf(params + used, sizeof(params) - used, ",\"%s\":%s", shellyMeterDataKey(), emdata);
     if (written <= 0 || (size_t)written >= sizeof(params) - used) return;
     used += (size_t)written;
   }
@@ -1543,18 +1561,27 @@ void serviceRpcTcp() {
   if (g_wsConnected) {
     serviceWebSocketFrames();
     if (g_wsConnected) serviceWebSocketNotify();
-    // A single persistent WebSocket is intentionally supported on the C3. Reject additional
-    // sockets cleanly instead of allocating unbounded client state or starving the gateway.
+    // One persistent WebSocket client is supported on the ESP32-C3.
     WiFiClient extra = g_rpcTcpServer.available();
     if (extra) {
-      writeRpcHttpResponse(extra, 503,
-        "{\"error\":{\"code\":-32000,\"message\":\"Shelly RPC connection limit reached\"}}");
+      if (!rpcClientAllowed(extra.remoteIP())) {
+        ++g_rpcDeniedCount;
+        writeRpcHttpResponse(extra, 403, "{\"error\":{\"code\":-32003,\"message\":\"Client not allowed\"}}");
+      } else {
+        writeRpcHttpResponse(extra, 503, "{\"error\":{\"code\":-32000,\"message\":\"Shelly RPC connection limit reached\"}}");
+      }
       extra.stop();
     }
     return;
   }
   WiFiClient incoming = g_rpcTcpServer.available();
   if (!incoming) return;
+  if (!rpcClientAllowed(incoming.remoteIP())) {
+    ++g_rpcDeniedCount;
+    writeRpcHttpResponse(incoming, 403, "{\"error\":{\"code\":-32003,\"message\":\"Client not allowed\"}}");
+    incoming.stop();
+    return;
+  }
   handleRpcTcpHttp(incoming);
 }
 
@@ -1608,6 +1635,11 @@ void shellyemu_handle_cfg() {
   deviceId.trim();
   if (deviceId.length() && !validDeviceId(deviceId.c_str())) { bad("device_id"); return; }
 
+  String rpcAllowText = g_httpServer->arg("rpc_allow");
+  rpcAllowText.trim();
+  if (rpcAllowText.length() >= sizeof(g_rpcAllowlist) ||
+      !validRpcAllowlist(rpcAllowText.c_str())) { bad("rpc_allowlist"); return; }
+
   String pushOnText = g_httpServer->arg("push_on");
   if (pushOnText != "0" && pushOnText != "1" && pushOnText != "true" && pushOnText != "false") {
     bad("push_enabled"); return;
@@ -1642,6 +1674,7 @@ void shellyemu_handle_cfg() {
   g_powerOffsetW = (int16_t)offset;
   g_staleSeconds = (uint16_t)stale;
   deviceId.toCharArray(g_deviceIdOverride, sizeof(g_deviceIdOverride));
+  rpcAllowText.toCharArray(g_rpcAllowlist, sizeof(g_rpcAllowlist));
   g_pushEnabled = newPushEnabled;
   pushIpText.toCharArray(g_pushIp, sizeof(g_pushIp));
   g_pushPort = (uint16_t)pushPort;
@@ -1674,6 +1707,7 @@ void shellyemu_handle_cfg() {
   g_prefs.putShort("offset", g_powerOffsetW);
   g_prefs.putUShort("stale", g_staleSeconds);
   g_prefs.putString("devid", g_deviceIdOverride);
+  g_prefs.putString("rpc_allow", g_rpcAllowlist);
   g_prefs.putBool("push_on", g_pushEnabled);
   g_prefs.putString("push_ip", g_pushIp);
   g_prefs.putUShort("push_port", g_pushPort);
@@ -1740,7 +1774,7 @@ void servicePush() {
   Reader *reader = activeReader();
   int32_t power = 0;
   char em[768] = "";
-  if (!reader || !buildEmStatus(em, sizeof(em), reader, power)) {
+  if (!reader || !buildShellyMeterStatus(em, sizeof(em), reader, power)) {
     // Count one unavailable-data episode, not one drop on every main-loop pass.
     if (!g_pushDataUnavailable) ++g_pushNoDataCount;
     g_pushDataUnavailable = true;
@@ -1758,7 +1792,7 @@ void servicePush() {
   g_pushDataUnavailable = false;
 
   char emdata[512] = "";
-  const bool haveEnergy = buildEmDataStatus(emdata, sizeof(emdata), reader);
+  const bool haveEnergy = buildShellyMeterDataStatus(emdata, sizeof(emdata), reader);
   const bool powerChanged = !g_havePushSnapshot || strcmp(em, g_lastPushedEm) != 0;
   const bool energyChanged = haveEnergy &&
       (!g_havePushSnapshot || !g_lastPushedHaveEnergy || strcmp(emdata, g_lastPushedEmData) != 0);
@@ -1787,7 +1821,7 @@ void servicePush() {
   size_t paramsUsed = (size_t)paramsWritten;
   if (includePower) {
     paramsWritten = snprintf(params + paramsUsed, sizeof(params) - paramsUsed,
-                             ",\"em:0\":%s", em);
+                             ",\"%s\":%s", shellyMeterKey(), em);
     if (paramsWritten <= 0 || (size_t)paramsWritten >= sizeof(params) - paramsUsed) {
       ++g_pushFailureCount;
       return;
@@ -1796,7 +1830,7 @@ void servicePush() {
   }
   if (includeEnergy) {
     paramsWritten = snprintf(params + paramsUsed, sizeof(params) - paramsUsed,
-                             ",\"emdata:0\":%s", emdata);
+                             ",\"%s\":%s", shellyMeterDataKey(), emdata);
     if (paramsWritten <= 0 || (size_t)paramsWritten >= sizeof(params) - paramsUsed) {
       ++g_pushFailureCount;
       return;
@@ -1888,6 +1922,9 @@ void shellyemu_register_http(WebServer *server) {
     {"/rpc/EM.GetStatus", "EM.GetStatus"},
     {"/rpc/EM.GetConfig", "EM.GetConfig"},
     {"/rpc/EMData.GetStatus", "EMData.GetStatus"},
+    {"/rpc/EM1.GetStatus", "EM1.GetStatus"},
+    {"/rpc/EM1.GetConfig", "EM1.GetConfig"},
+    {"/rpc/EM1Data.GetStatus", "EM1Data.GetStatus"},
     {"/rpc/Shelly.GetComponents", "Shelly.GetComponents"},
     {"/rpc/Shelly.GetConfig", "Shelly.GetConfig"},
     {"/rpc/Shelly.GetDeviceInfo", "Shelly.GetDeviceInfo"},
@@ -1936,8 +1973,10 @@ String shellyemu_status_json() {
   loadConfig();
   Reader *r = activeReader();
   const bool automatic = !(g_readerHandle[0] || g_readerHandle[1] || g_readerHandle[2]);
-  String profile = g_phaseCount == 1 ? String("single_phase_L") + String((char)('1' + g_targetPhase))
-                                     : String("triphase_balanced_total");
+  String profile = String(shellyProfileName());
+  String phaseMapping = g_phaseCount == 1
+      ? String("aggregate_on_L") + String((char)('1' + g_targetPhase))
+      : String("balanced_synthetic_split");
   String j = String("{\"enabled\":") + (g_enabled ? "true" : "false");
   j += ",\"listening\":" + String(g_udpStarted ? "true" : "false");
   j += ",\"port\":" + String(kRpcPort); // compatibility: Marstek UDP listener
@@ -1957,6 +1996,16 @@ String shellyemu_status_json() {
   j += ",\"wifi_rssi\":" + String(WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0);
   j += ",\"web_stack_high_water\":" + String((unsigned long)uxTaskGetStackHighWaterMark(nullptr));
   j += ",\"profile\":" + jsonQuote(profile);
+  j += ",\"phase_mapping\":" + jsonQuote(phaseMapping);
+  j += ",\"measurement_is_synthetic\":" + String(g_phaseCount == 3 ? "true" : "false");
+  j += ",\"measurement_kind\":" + jsonQuote(g_phaseCount == 1 ? "single_aggregate_meter" : "synthetic_balanced_phases");
+  j += ",\"rpc_allowlist\":" + jsonQuote(g_rpcAllowlist);
+  j += ",\"rpc_allowlist_enabled\":" + String(g_rpcAllowlist[0] ? "true" : "false");
+  j += ",\"rpc_denied\":" + String(g_rpcDeniedCount);
+  j += ",\"rpc_requests\":" + String(g_rpcRequestCount);
+  j += ",\"last_request_ip\":" + (g_lastRequesterIp[0] ? jsonQuote(String(g_lastRequesterIp)) : String("null"));
+  j += ",\"last_request_port\":" + String(g_lastRequesterPort);
+  j += ",\"last_transport\":" + (g_lastTransport[0] ? jsonQuote(String(g_lastTransport)) : String("null"));
   j += ",\"configured_reader\":" + jsonQuote(automatic ? "000000" : readerHandleHex(g_readerHandle).c_str());
   j += ",\"src\":" + String(g_powerSource);
   j += ",\"phase_count\":" + String(g_phaseCount);
