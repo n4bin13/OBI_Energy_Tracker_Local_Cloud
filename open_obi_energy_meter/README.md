@@ -1091,10 +1091,15 @@ Home-Assistant-Shelly-Integration verwendet den WebSocket-Pfad und lauscht nicht
   VLAN-Regeln oder Router, die Subnetz-Broadcasts blockieren, können die Erkennung verhindern.
 - Der OBI-Reader muss gekoppelt, diesem Gateway zugewiesen und mit einem aktuellen Messwert verfügbar sein. Die
   Emulation nimmt automatisch den zuletzt aktualisierten zugewiesenen Reader; der Marstek-UDP-Port ist fest **1010**.
-- Der Reader liefert eine Gesamtleistung, keine drei getrennten Phasenmessungen. Entsprechend dem getesteten
-  Dreiphasen-Modus von Energy2Shelly wird die Gesamtleistung gleichmäßig auf A/B/C verteilt. Die Summe entspricht
-  dem OBI-Gesamtwert. Das sind **rechnerisch ausgeglichene Phasenwerte**, keine echten Einzelphasenmessungen.
-  Die kumulierten Bezugs- und Einspeiseenergien in Wh werden ebenso verteilt.
+- Der OBI-Reader liefert eine Gesamtleistung, keine drei getrennten Phasenmessungen. Im **Einphasenmodus** meldet
+  sich das Shelly-Gerät nativ mit dem Profil **monophase** und genau einem EM1-Messkanal (em1:0) samt
+  Energiekomponente (em1data:0). Der Messkanal führt den Gesamtwert auf der ausgewählten Zielphase L1/L2/L3;
+  es werden keine zusätzlichen Phasenmessungen erfunden.
+- Im **Dreiphasenmodus** bleibt das Profil **triphase**. Der Gesamtwert wird rechnerisch gleichmäßig auf A/B/C
+  verteilt (Rest auf C), damit die Summe exakt dem OBI-Wert entspricht. Das sind **synthetisch ausgeglichene
+  Phasenwerte**, keine echten Einzelphasenmessungen. Die kumulierten Bezugs- und Einspeiseenergien werden
+  analog dargestellt. Spannung, Netzfrequenz und Leistungsfaktor stammen aus konfigurierten Annahmen und
+  werden vom OBI-Reader nicht separat pro Phase gemessen.
 - Netzbezug ist positiv, Einspeisung negativ (Shelly-Konvention). Energiezähler werden in **Wh** und nicht kWh
   übertragen und gegen Rücksprünge abgesichert.
 - Gibt es keinen brauchbaren oder aktuellen Leistungswert (älter als 300 s), beantwortet das Gateway die
@@ -1102,9 +1107,16 @@ Home-Assistant-Shelly-Integration verwendet den WebSocket-Pfad und lauscht nicht
   regeln könnte.
 - Im Broadcast-Bereich sollte nur ein Zähleremulator auf UDP 1010 antworten. Ein echter Shelly Pro 3EM oder ein
   weiterer Emulator auf demselben Port kann die Auswahl des Jupiters mehrdeutig machen.
-- Zur Diagnose unter `/api/status` das Objekt `shelly_pro3em` prüfen. Es zeigt UDP- und TCP-Listener, WebSocket-Verbindungsstatus, RPC-Anfragen, empfangene Frames, `NotifyStatus`-Nachrichten und Protokollfehler. Zusätzlich werden freier und minimaler Heap, größter freier Speicherblock, Wi-Fi-RSSI und Stack-Watermark des Web-Tasks ausgegeben.
-  ungültige Datagramme, gültige RPC-Anfragen, gesendete Antworten, verworfene Anfragen ohne Messwert, unbekannte
-  Methoden, die letzte RPC-Methode sowie Reader-ID, Meldeintervall und Messwertquelle.
+- Zur Diagnose unter /api/status das Objekt shelly_pro3em prüfen. Es zeigt UDP- und TCP-Listener,
+  WebSocket-Verbindungsstatus, RPC-Anfragen, empfangene Frames, NotifyStatus-Nachrichten, ungültige Datagramme,
+  verworfene Messwertanfragen und Protokollfehler. Zusätzlich werden freier/minimaler Heap, größter freier
+  Speicherblock, Wi-Fi-RSSI, Stack-Watermark, letzte Methode, Absender-IP samt Port und Transport, Anzahl
+  abgewiesener Clients, Reader-ID, Messwertalter und Quelle ausgegeben.
+- Optional kann eine IPv4-Allowlist für Shelly-RPC eingetragen werden. Sie schützt TCP/81 und die HTTP-RPC-Routen
+  des Dashboards auf Port 80; bis zu acht feste Client-Adressen werden kommasepariert eingetragen.
+  Die Home-Assistant-IP muss enthalten sein. Ein leeres Feld lässt den Zugriff wie bisher für alle Geräte im LAN
+  offen. **Marstek UDP/1010 wird ausdrücklich nicht gefiltert**, damit Discovery und Messwertabfrage unberührt
+  bleiben.
 
 Die RPC-Oberfläche deckt die von Energy2Shelly üblichen Shelly-Pro-3EM-Methoden ab, darunter
 EM.GetStatus, EMData.GetStatus, Shelly.GetDeviceInfo, Shelly.GetComponents sowie passende Sys-/WiFi-Methoden.
@@ -1224,3 +1236,15 @@ ausschalten — der Rest passiert von selbst, kein Werksreset nötig.
 - Passiv mitlesen (Sniffer): [`../05-lora-direct-868mhz/`](../05-lora-direct-868mhz/)
 - Reader = BAT32G135, OBIS / IEC-62056: [`../02-hardware/`](../02-hardware/)
 - Reader-Firmware in IDA (eigener Dump): [`../firmware/`](../firmware/)
+
+
+### Entwicklungs- und Update-Workflow
+
+Nur .github/workflows/build.yml veröffentlicht automatisch Releases. Der Workflow berechnet die nächste
+Patch-Version anhand der höchsten vorhandenen Versions-Tag-Nummer und baut alle Gateway-Boards sowie die
+Reader-Mods. build-marstek.yml ist ein manueller C3-Diagnosebuild ohne Release- oder Tag-Veröffentlichung.
+Damit konkurrieren keine zwei Pipelines mehr um dieselbe Versionsnummer.
+
+Ein wöchentlicher Upstream-Abgleich von atc1441/main erstellt einen Pull Request auf diesen Fork.
+Konflikte oder fehlgeschlagene Prüfungen werden nicht automatisch auf main übernommen; der PR muss geprüft
+werden, damit Shelly-Erweiterung und OTA-Schutz erhalten bleiben.

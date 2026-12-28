@@ -192,6 +192,9 @@ button:disabled{opacity:.5;cursor:default}
   </div>
   <label id=lshstale>Messwert-Timeout (Sekunden, 0 = nie)</label><input id=shstale type=number min=0 max=65535 value=300>
   <label id=lshid>Shelly-Geräte-ID (leer = automatisch)</label><input id=shid maxlength=39 placeholder="shellypro3em-…">
+  <label id=lshrallow>Erlaubte Shelly-RPC-IPv4-Clients (leer = alle)</label>
+  <input id=shrallow type=text maxlength=127 placeholder="192.168.1.20,192.168.1.30">
+  <div class=msg id=shrallowhint style="margin:4px 0 8px"></div>
   <hr>
   <label style="display:flex;align-items:center;gap:8px;margin-top:12px;cursor:pointer">
    <input type=checkbox id=shpushon style="width:auto;margin:0"><span id=lshpushon>Unaufgeforderte Shelly-UDP-Updates</span></label>
@@ -374,15 +377,15 @@ $('beco').textContent=t('Speichern','Save');
 $('becopair').textContent=t('Kopplungsmodus (15 min)','Pairing mode (15 min)');
 $('hsh').textContent=t('Shelly Pro 3EM (Marstek Jupiter)','Shelly Pro 3EM (Marstek Jupiter)');
 $('lshon').textContent=t('Shelly-Emulation aktivieren','Enable Shelly emulation');
-$('shnote').textContent=t('Lokale Shelly-Pro-3EM-Emulation für den Marstek Jupiter. UDP-Port 1010 und Gen2-Profil bleiben aus Kompatibilitätsgründen fest. Die Phasenwerte werden aus der Gesamtleistung rechnerisch verteilt und sind keine echten Einzelphasenmessungen.','Local Shelly Pro 3EM emulation for the Marstek Jupiter. UDP port 1010 and the Gen2 profile stay fixed for compatibility. Phase values are calculated allocations from aggregate power, not real individual phase measurements.');
+$('shnote').textContent=t('Lokale Shelly-Emulation für den Marstek Jupiter. Einphasenmodus nutzt das native Shelly-Profil monophase mit genau einem EM1-Messkanal. Dreiphasenmodus verteilt den OBI-Gesamtwert rechnerisch gleichmäßig; das sind keine echten Einzelphasenmessungen. Marstek UDP/1010 bleibt als Kompatibilitätspfad erhalten.','Local Shelly emulation for the Marstek Jupiter. Single-phase mode uses Shelly native monophase profile with exactly one EM1 meter channel. Three-phase mode splits the OBI aggregate evenly; these are not real per-phase measurements. Marstek UDP/1010 remains a compatibility path.');
 $('lshreader').textContent=t('Reader / Zählerquelle','Reader / meter source');
 $('oshauto').textContent=t('Automatisch (aktuellster Reader)','Automatic (freshest reader)');
 $('lshsrc').textContent=t('Leistungsquelle','Power source');
 $('oshsrc0').textContent=t('Automatisch (gemessen, sonst berechnet)','Automatic (reported, else calculated)');
 $('oshsrc1').textContent=t('Nur gemessen','Reported only');
 $('oshsrc2').textContent=t('Nur berechnet','Calculated only');
-$('lshphases').textContent=t('Phasenmodus','Phase mode');
-$('oshph3').textContent=t('Dreiphasig – gleichmäßig verteilen','Three-phase — balanced allocation');
+$('lshphases').textContent=t('Shelly-Profil / Phasenmodus','Shelly profile / phase mode');
+$('oshph3').textContent=t('Dreiphasig – synthetische Aufteilung','Three-phase — synthetic split');
 $('oshph1').textContent=t('Einphasig','Single-phase');
 $('lshphase').textContent=t('Zielphase bei Einphasenbetrieb','Target phase in single-phase mode');
 $('lshvolt').textContent=t('Spannung (V)','Voltage (V)');
@@ -391,12 +394,14 @@ $('lshpf').textContent=t('Leistungsfaktor (PF, %)','Power factor (PF, %)');
 $('lshoffset').textContent=t('Leistungsoffset (W)','Power offset (W)');
 $('lshstale').textContent=t('Messwert-Timeout (Sekunden, 0 = nie)','Measurement timeout (seconds, 0 = never)');
 $('lshid').textContent=t('Shelly-Geräte-ID (leer = automatisch)','Shelly device ID (blank = automatic)');
+$('lshrallow').textContent=t('Erlaubte Shelly-RPC-IPv4-Clients (leer = alle)','Allowed Shelly RPC IPv4 clients (blank = all)');
+$('shrallowhint').textContent=t('Optionaler Zugriffsschutz für Shelly-RPC über TCP/81 und HTTP-RPC auf Port 80. Feste IPv4-Adressen kommasepariert eintragen, z. B. die Home-Assistant-IP. Maximal acht Adressen. Marstek UDP/1010 bleibt davon unberührt.','Optional access control for Shelly RPC over TCP/81 and HTTP-RPC on port 80. Enter fixed IPv4 addresses separated by commas, e.g. the Home Assistant IP. Up to eight addresses. Marstek UDP/1010 is not affected.');
 $('lshpushon').textContent=t('Unaufgeforderte Shelly-UDP-Updates aktivieren','Enable unsolicited Shelly UDP updates');
 $('lshpuship').textContent=t('Empfänger IPv4-Adresse','Receiver IPv4 address');
 $('lshpushport').textContent=t('Empfänger-Port','Receiver port');
 $('lshpushdst').textContent=t('RPC-Zielkennung (dst)','RPC destination ID (dst)');
 $('lshpushsec').textContent=t('Heartbeat / Maximalintervall (Sekunden)','Heartbeat / maximum interval (seconds)');
-   $('shpushnote').textContent=t('Der Gateway stellt Shelly HTTP-RPC und WebSocket-RPC über TCP/81 bereit. Home Assistant kann darüber die native Shelly-Integration verwenden und Statusänderungen über NotifyStatus empfangen. Der optionale UDP-Push unten ist nur für eigene Listener gedacht; Marstek fragt weiterhin unverändert UDP/1010 ab.','The gateway exposes Shelly HTTP RPC and WebSocket RPC over TCP/81. Home Assistant can use the native Shelly integration and receive status changes through NotifyStatus. The optional UDP push below is only for custom listeners; Marstek polling remains on UDP/1010.');
+   $('shpushnote').textContent=t('Shelly HTTP-/WebSocket-RPC läuft über TCP/81. Die optionale IPv4-Allowlist schützt TCP/81 und die HTTP-RPC-Routen des Dashboards auf Port 80; Home Assistant muss eingetragen sein. UDP/1010 für Marstek bleibt davon unberührt.','Shelly HTTP/WebSocket RPC uses TCP/81. The optional IPv4 allowlist protects TCP/81 and dashboard HTTP RPC routes on port 80; Home Assistant must be included. Marstek UDP/1010 is not affected.');
 $('bsh').textContent=t('Speichern','Save');
 $('hble').textContent=t('BTHome (verschlüsselte BLE-Leistungsausgabe)','BTHome (encrypted BLE power output)');
 $('lbleon').textContent=t('Aktiviert — Leistung verschlüsselt per Bluetooth senden','Enabled — broadcast power over Bluetooth, encrypted');
@@ -511,6 +516,7 @@ async function load(){try{
      $('shvolt').value=sh.voltage_v??230;$('shfreq').value=String(sh.frequency_hz??50);
      $('shpf').value=sh.pf_percent??100;$('shoffset').value=sh.power_offset_w??0;$('shstale').value=sh.stale_limit_s??300;
      $('shid').value=sh.device_id_override||'';
+     $('shrallow').value=sh.rpc_allowlist||'';
      $('shpushon').checked=!!sh.push_enabled;$('shpuship').value=sh.push_ip||'';
      $('shpushport').value=sh.push_port||10101;$('shpushdst').value=sh.push_dst||'homeassistant';
      $('shpushsec').value=sh.push_interval_s||5;
@@ -519,13 +525,15 @@ async function load(){try{
      const stat=!sh.enabled?t('deaktiviert','disabled'):!sh.tcp_listening?t('Shelly-RPC startet','Shelly RPC starting'):t('aktiv – Shelly RPC TCP/81 · Marstek UDP/1010','active — Shelly RPC TCP/81 · Marstek UDP/1010');
     $('shstat').innerHTML=(sh.enabled?'<span class="dot on"></span>':'<span class="dot idle"></span>')+stat+
       (sh.reader_id?' · Reader <code>'+esc(sh.reader_id)+'</code> · '+sh.power_w+' W':' · '+t('kein aktueller Readerwert','no current reader value'));
-     $('shidline').innerHTML=t('Geräte-ID','Device ID')+': <code>'+esc(sh.device_id||'')+'</code> · Shelly RPC/TCP <code>'+(sh.rpc_tcp_port||81)+'</code> · Marstek UDP <code>1010</code>';
+     $('shidline').innerHTML=t('Geräte-ID','Device ID')+': <code>'+esc(sh.device_id||'')+'</code> · Profil <code>'+esc(sh.profile||'')+'</code> · Shelly RPC/TCP <code>'+(sh.rpc_tcp_port||81)+'</code> · Marstek UDP <code>1010</code>';
     $('lshpushsec').textContent=t('Heartbeat / Maximalintervall (Sekunden)','Heartbeat / maximum interval (seconds)');
      $('shdiag').innerHTML=t('UDP-Pakete','UDP packets')+' <code>'+sh.packets+'</code> · '+t('UDP-RPC-Anfragen','UDP RPC requests')+' <code>'+sh.requests+'</code> · '+t('UDP-Antworten','UDP replies')+' <code>'+sh.replies_sent+'</code> · '+
        t('ungültig','invalid')+' <code>'+sh.invalid_packets+'</code> · '+t('ohne Messwert verworfen','no-data drops')+' <code>'+sh.no_data_drops+'</code> · '+
-       t('letzte UDP-Methode','Last UDP method')+' <code>'+esc(sh.last_method||'–')+'</code> · '+t('letztes Paket vor','last packet')+' <code>'+sh.last_packet_age_s+' s</code> · '+
+       t('letzte Methode','Last method')+' <code>'+esc(sh.last_method||'–')+'</code> · '+t('letzter Absender','last requester')+' <code>'+(sh.last_request_ip?esc(sh.last_request_ip)+':'+sh.last_request_port:'–')+' / '+esc(sh.last_transport||'–')+'</code> · '+t('abgewiesen','denied')+' <code>'+(sh.rpc_denied||0)+'</code> · '+t('letztes Paket vor','last packet')+' <code>'+sh.last_packet_age_s+' s</code> · '+
        'WS <code>'+(sh.ws_connected?t('verbunden','connected'):t('bereit','ready'))+' / '+(sh.ws_rpc_requests||0)+' RPC / '+(sh.ws_notifications||0)+' NotifyStatus / '+(sh.ws_frames_received||0)+' Frames</code> · '+
        'Heap <code>'+sh.free_heap+' B (min '+sh.min_free_heap+' B), Block '+sh.largest_free_block+' B</code> · Wi-Fi <code>'+sh.wifi_rssi+' dBm</code> · Stack <code>'+sh.web_stack_high_water+' B</code> · '+
+       t('Messmodell','measurement')+' <code>'+t(sh.measurement_is_synthetic?'synthetisch (3 Phasen)':'einphasiger Gesamtwert',sh.measurement_is_synthetic?'synthetic (3 phases)':'single-phase aggregate')+'</code> · '+
+       t('RPC-Allowlist','RPC allowlist')+' <code>'+(sh.rpc_allowlist_enabled?t('aktiv','enabled')+': '+esc(sh.rpc_allowlist):t('aus','off'))+'</code> · '+
        t('UDP-Push','UDP push')+' <code>'+(sh.push_enabled?(sh.push_sent+' ('+(sh.push_change_sent||0)+' '+t('Änderungen','changes')+', '+(sh.push_heartbeats||0)+' '+t('Heartbeats','heartbeats')+') / '+sh.push_failures+' '+t('Fehler','errors')):t('aus','off'))+'</code>' +
        (sh.last_push_kind?' · '+t('zuletzt','last')+' <code>'+esc(sh.last_push_kind)+'</code>':'');
    }
@@ -565,6 +573,7 @@ async function saveShelly(){const m=$('shmsg');m.textContent='…';
  b.set('src',$('shsrc').value);b.set('phases',$('shphases').value);b.set('target',$('shphase').value);
  b.set('volt',$('shvolt').value);b.set('freq',$('shfreq').value);b.set('pf',$('shpf').value);
  b.set('offset',$('shoffset').value);b.set('stale',$('shstale').value);b.set('devid',$('shid').value.trim());
+ b.set('rpc_allow',$('shrallow').value.trim());
  b.set('push_on',$('shpushon').checked?'1':'0');b.set('push_ip',$('shpuship').value.trim());
  b.set('push_port',$('shpushport').value);b.set('push_dst',$('shpushdst').value.trim());b.set('push_interval',$('shpushsec').value);
  try{const r=await(await fetch('/api/shelly',{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded'},body:b})).json();

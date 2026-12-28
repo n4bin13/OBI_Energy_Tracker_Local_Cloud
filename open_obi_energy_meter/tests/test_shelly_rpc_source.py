@@ -52,8 +52,8 @@ def test_notify_status_is_event_driven_and_has_heartbeat():
     assert "constexpr uint32_t kPushMinIntervalMs = 500" in SOURCE
     assert "constexpr uint32_t kWsHeartbeatIntervalMs = 5000UL" in SOURCE
     assert r'\"method\":\"NotifyStatus\"' in SOURCE
-    assert r'\"em:0\"' in SOURCE
-    assert r'\"emdata:0\"' in SOURCE
+    assert 'shellyMeterKey()' in SOURCE
+    assert 'shellyMeterDataKey()' in SOURCE
 
 
 def test_both_shelly_discovery_services_advertise_the_sidecar_port():
@@ -85,3 +85,54 @@ def test_settings_and_readme_describe_the_new_rpc_transport():
     assert "WebSocket-RPC" in README
     assert "ws://<gateway-ip>:81/rpc" in README
     assert "UDP/1010" in README
+
+
+
+def test_native_shelly_monophase_profile_uses_em1_components():
+    assert 'shellyProfileName() { return g_phaseCount == 1 ? "monophase" : "triphase"; }' in SOURCE
+    assert 'buildEm1Status' in SOURCE
+    assert 'buildEm1DataStatus' in SOURCE
+    assert 'buildEm1Config' in SOURCE
+    assert 'return g_phaseCount == 1 ? "em1:0" : "em:0";' in SOURCE
+    assert 'return g_phaseCount == 1 ? "em1data:0" : "emdata:0";' in SOURCE
+
+
+def test_legacy_marstek_em_schema_marks_only_selected_phase_active_in_mono_mode():
+    assert 'Legacy Pro3EM response retained for Marstek UDP/1010' in SOURCE
+    assert 'g_phaseCount == 1 && g_targetPhase != 0' in SOURCE
+    assert 'g_phaseCount == 1 && g_targetPhase != 1' in SOURCE
+    assert 'g_phaseCount == 1 && g_targetPhase != 2' in SOURCE
+
+
+def test_rpc_allowlist_protects_tcp_and_dashboard_http_not_udp():
+    assert 'bool validRpcAllowlist(const char *text)' in SOURCE
+    assert 'bool rpcClientAllowed(const IPAddress &clientIp)' in SOURCE
+    assert 'rpcClientAllowed(incoming.remoteIP())' in SOURCE
+    assert 'rpcClientAllowed(remoteIp)' in SOURCE
+    udp_block = SOURCE.split('void handleUdpPacket(int packetSize) {', 1)[1].split('void sendHttpMethod', 1)[0]
+    assert 'rpcClientAllowed' not in udp_block
+    assert 'g_prefs.putString("rpc_allow", g_rpcAllowlist)' in SOURCE
+
+
+def test_transport_diagnostics_and_measurement_provenance_are_exported():
+    for field in ('last_request_ip','last_request_port','last_transport','rpc_denied',
+                  'rpc_allowlist_enabled','measurement_is_synthetic','measurement_kind'):
+        assert f'"{field}"' in SOURCE
+
+
+def test_settings_expose_profile_and_ipv4_allowlist():
+    assert 'id=shrallow' in SETTINGS
+    assert "b.set('rpc_allow'" in SETTINGS
+    assert 'monophase' in SETTINGS
+    assert 'rpc_denied' in SETTINGS
+
+
+def test_release_has_single_publisher_and_upstream_sync_is_pr_based():
+    repo = ROOT.parent
+    build = (repo / ".github" / "workflows" / "build.yml").read_text(encoding="utf-8")
+    manual = (repo / ".github" / "workflows" / "build-marstek.yml").read_text(encoding="utf-8")
+    sync = (repo / ".github" / "workflows" / "upstream-sync.yml").read_text(encoding="utf-8")
+    assert "softprops/action-gh-release" in build
+    assert "softprops/action-gh-release" not in manual
+    assert "workflow_dispatch:" in manual
+    assert "schedule:" in sync and "create-pull-request@v7" in sync
